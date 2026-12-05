@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pipeline } from 'node:stream/promises';
 import bcrypt from 'bcryptjs';
 import cors from 'cors';
 import express from 'express';
@@ -13,7 +14,8 @@ import mongoose from 'mongoose';
 import morgan from 'morgan';
 import multer from 'multer';
 import {
-  Comment, Community, Conversation, FollowRequest, Message, Notification, Post, Report, Story, User
+  Comment, Community, Conversation, FollowRequest, Message, Notification, Post, Report, Story,
+  StoryComment, User
 } from './models.js';
 
 const app = express();
@@ -44,22 +46,33 @@ const videoTypes = new Map([
   ['video/webm', '.webm'],
   ['video/quicktime', '.mov']
 ]);
-const allowedTypes = new Map([...imageTypes, ...videoTypes]);
+const audioTypes = new Map([
+  ['audio/mpeg', '.mp3'],
+  ['audio/mp4', '.m4a'],
+  ['audio/aac', '.aac'],
+  ['audio/wav', '.wav'],
+  ['audio/x-wav', '.wav'],
+  ['audio/ogg', '.ogg'],
+  ['audio/webm', '.webm']
+]);
+const mediaTypes = new Map([...imageTypes, ...videoTypes]);
+const fileTypes = new Map([...mediaTypes, ...audioTypes]);
+let mediaBucket;
 
 fs.mkdirSync(uploadsDir, { recursive: true });
 
 const storage = multer.diskStorage({
   destination: uploadsDir,
   filename: (req, file, callback) => {
-    callback(null, `${crypto.randomUUID()}${allowedTypes.get(file.mimetype)}`);
+    callback(null, `${crypto.randomUUID()}${fileTypes.get(file.mimetype)}`);
   }
 });
-const createUpload = (types, maxSize) => multer({
+const createUpload = (types, maxSize, message = 'Choose a supported file.') => multer({
   storage,
   limits: { fileSize: maxSize },
   fileFilter: (req, file, callback) => {
     if (!types.has(file.mimetype)) {
-      const error = new Error('Choose a supported image or video file.');
+      const error = new Error(message);
       error.statusCode = 415;
       callback(error);
       return;
@@ -67,15 +80,90 @@ const createUpload = (types, maxSize) => multer({
     callback(null, true);
   }
 });
-const uploadMedia = createUpload(allowedTypes, 50 * 1024 * 1024).single('media');
-const uploadAvatar = createUpload(imageTypes, 12 * 1024 * 1024).single('media');
-const uploadPostMedia = createUpload(allowedTypes, 50 * 1024 * 1024).array('media', 10);
-const uploadMessageMedia = createUpload(allowedTypes, 50 * 1024 * 1024).single('media');
+const uploadMedia = createUpload(mediaTypes, 50 * 1024 * 1024, 'Choose a supported image or video file.').single('media');
+const uploadAvatar = createUpload(imageTypes, 12 * 1024 * 1024, 'Choose a supported image file.').single('media');
+const uploadPostMedia = multer({
+  storage,
+  limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (req, file, callback) => {
+    const types = file.fieldname === 'music' ? audioTypes : file.fieldname === 'media' ? mediaTypes : null;
+    if (!types?.has(file.mimetype)) {
+      const error = new Error(file.fieldname === 'music'
+        ? 'Choose a supported audio file.'
+        : 'Choose a supported image or video file.');
+      error.statusCode = 415;
+      callback(error);
+      return;
+    }
+    callback(null, true);
+  }
+}).fields([{ name: 'media', maxCount: 10 }, { name: 'music', maxCount: 1 }]);
+const uploadStoryMedia = multer({
+  storage,
+  limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (req, file, callback) => {
+    const types = file.fieldname === 'music' ? audioTypes : file.fieldname === 'media' ? mediaTypes : null;
+    if (!types?.has(file.mimetype)) {
+      const error = new Error(file.fieldname === 'music'
+        ? 'Choose a supported audio file.'
+        : 'Choose a supported image or video file.');
+      error.statusCode = 415;
+      callback(error);
+      return;
+    }
+    callback(null, true);
+  }
+}).fields([{ name: 'media', maxCount: 1 }, { name: 'music', maxCount: 1 }]);
+const uploadMessageMedia = createUpload(mediaTypes, 50 * 1024 * 1024, 'Choose a supported image or video file.').single('media');
 
 app.use(cors({ origin: process.env.CLIENT_URL || 'http://localhost:5173' }));
 app.use(express.json({ limit: '1mb' }));
 app.use(morgan('dev'));
 app.use('/uploads', express.static(uploadsDir, { index: false, maxAge: '1d' }));
+
+app.get('/api/media/:id', async (req, res, next) => {
+  if (!/^[a-f0-9]{24}$/i.test(req.params.id)) {
+    return res.status(400).json({ message: 'Invalid media identifier.' });
+  }
+  try {
+    const id = new mongoose.Types.ObjectId(req.params.id);
+    const file = await mediaBucket.find({ _id: id }).next();
+    if (!file) return res.status(404).json({ message: 'Media file not found.' });
+    const length = file.length;
+    const range = req.headers.range;
+    res.set({
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'Content-Type': file.metadata?.contentType || 'application/octet-stream',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match || (!match[1] && !match[2])) {
+        res.set('Content-Range', `bytes */${length}`);
+        return res.status(416).end();
+      }
+      const suffixLength = Number(match[2]);
+      const start = match[1] ? Number(match[1]) : Math.max(length - suffixLength, 0);
+      const end = match[1]
+        ? match[2] ? Math.min(Number(match[2]), length - 1) : length - 1
+        : length - 1;
+      if (start >= length || start > end) {
+        res.set('Content-Range', `bytes */${length}`);
+        return res.status(416).end();
+      }
+      res.status(206).set({
+        'Content-Length': String(end - start + 1),
+        'Content-Range': `bytes ${start}-${end}/${length}`
+      });
+      return mediaBucket.openDownloadStream(id, { start, end: end + 1 }).on('error', next).pipe(res);
+    }
+    res.set('Content-Length', String(length));
+    return mediaBucket.openDownloadStream(id).on('error', next).pipe(res);
+  } catch (error) {
+    return next(error);
+  }
+});
 
 const createToken = user => jsonwebtoken.sign(
   { id: user._id, role: user.role },
@@ -138,7 +226,9 @@ function notify(recipientId, actorId, type, entityId) {
 }
 
 function validMediaUrl(url) {
-  return typeof url === 'string' && /^\/uploads\/[a-f0-9-]+\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(url);
+  return typeof url === 'string' &&
+    (/^\/uploads\/[a-f0-9-]+\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(url) ||
+      /^\/api\/media\/[a-f0-9]{24}$/i.test(url));
 }
 
 function canViewUserContent(viewer, author) {
@@ -146,10 +236,28 @@ function canViewUserContent(viewer, author) {
     viewer.following.some(id => String(id) === String(author._id));
 }
 
+function canViewStory(viewer, story) {
+  return String(viewer._id) === String(story.authorId) ||
+    viewer.following.some(id => String(id) === String(story.authorId));
+}
+
 function removeUploadedFiles(files = []) {
   for (const file of files) {
     if (file?.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
   }
+}
+
+function uploadedFiles(req) {
+  if (Array.isArray(req.files)) return req.files;
+  return Object.values(req.files || {}).flat();
+}
+
+function uploadedMediaFiles(req) {
+  return Array.isArray(req.files) ? req.files : req.files?.media || [];
+}
+
+function uploadedMusicFile(req) {
+  return Array.isArray(req.files) ? null : req.files?.music?.[0] || null;
 }
 
 function parseMediaList(value) {
@@ -163,9 +271,47 @@ function parseMediaList(value) {
   }
 }
 
-function toMediaItem(file) {
+async function storeUploadedFile(file, expiresAt = null) {
+  const uploadStream = mediaBucket.openUploadStream(file.filename, {
+    metadata: {
+      contentType: file.mimetype,
+      ...(expiresAt ? { expiresAt } : {})
+    }
+  });
+  await pipeline(fs.createReadStream(file.path), uploadStream);
+  await fs.promises.unlink(file.path);
+  return `/api/media/${uploadStream.id.toString()}`;
+}
+
+async function deleteStoredMedia(url) {
+  const match = typeof url === 'string' && /^\/api\/media\/([a-f0-9]{24})$/i.exec(url);
+  if (!match) return;
+  const id = new mongoose.Types.ObjectId(match[1]);
+  if (await mediaBucket.find({ _id: id }).hasNext()) {
+    await mediaBucket.delete(id);
+  }
+}
+
+async function removeUnusedStoredMedia(url) {
+  if (!validMediaUrl(url)) return;
+  const [postReference, storyReference, messageReference, userReference] = await Promise.all([
+    Post.exists({ $or: [{ mediaUrl: url }, { 'media.url': url }, { musicUrl: url }] }),
+    Story.exists({ $or: [{ mediaUrl: url }, { musicUrl: url }] }),
+    Message.exists({ mediaUrl: url }),
+    User.exists({ avatarUrl: url })
+  ]);
+  if (postReference || storyReference || messageReference || userReference) return;
+  if (url.startsWith('/api/media/')) {
+    await deleteStoredMedia(url);
+    return;
+  }
+  const filePath = path.join(uploadsDir, path.basename(url));
+  if (fs.existsSync(filePath)) await fs.promises.unlink(filePath);
+}
+
+async function toMediaItem(file) {
   return {
-    url: `/uploads/${file.filename}`,
+    url: await storeUploadedFile(file),
     mediaType: imageTypes.has(file.mimetype) ? 'image' : 'video'
   };
 }
@@ -354,15 +500,21 @@ app.post('/api/auth/google', async (req, res, next) => {
 });
 
 app.post('/api/uploads', authenticate, (req, res, next) => {
-  uploadMedia(req, res, error => {
+  uploadMedia(req, res, async error => {
     if (error) return next(error);
     if (!req.file) return res.status(400).json({ message: 'Choose a photo or video to upload.' });
     if (imageTypes.has(req.file.mimetype) && req.file.size > 12 * 1024 * 1024) {
       fs.unlinkSync(req.file.path);
       return res.status(413).json({ message: 'Photos must be 12 MB or smaller.' });
     }
-    const mediaType = imageTypes.has(req.file.mimetype) ? 'image' : 'video';
-    return res.status(201).json({ url: `/uploads/${req.file.filename}`, mediaType });
+    try {
+      const url = await storeUploadedFile(req.file);
+      const mediaType = imageTypes.has(req.file.mimetype) ? 'image' : 'video';
+      return res.status(201).json({ url, mediaType });
+    } catch (storeError) {
+      removeUploadedFiles([req.file]);
+      return next(storeError);
+    }
   });
 });
 
@@ -370,12 +522,21 @@ app.post('/api/users/me/avatar', authenticate, (req, res, next) => {
   uploadAvatar(req, res, async error => {
     if (error) return next(error);
     if (!req.file) return res.status(400).json({ message: 'Choose a profile photo to upload.' });
+    let avatarUrl = '';
+    let userSaved = false;
+    const previousAvatarUrl = req.user.avatarUrl;
     try {
-      req.user.avatarUrl = `/uploads/${req.file.filename}`;
+      avatarUrl = await storeUploadedFile(req.file);
+      req.user.avatarUrl = avatarUrl;
       await req.user.save();
+      userSaved = true;
+      if (previousAvatarUrl && previousAvatarUrl !== avatarUrl) {
+        await removeUnusedStoredMedia(previousAvatarUrl);
+      }
       return res.json({ user: cleanUser(req.user) });
     } catch (saveError) {
-      fs.unlinkSync(req.file.path);
+      removeUploadedFiles([req.file]);
+      if (avatarUrl && !userSaved) await deleteStoredMedia(avatarUrl);
       return next(saveError);
     }
   });
@@ -529,10 +690,14 @@ app.get('/api/posts/:id', authenticate, async (req, res, next) => {
 app.post('/api/posts', authenticate, (req, res, next) => {
   uploadPostMedia(req, res, async uploadError => {
     if (uploadError) {
-      removeUploadedFiles(req.files || []);
+      removeUploadedFiles(uploadedFiles(req));
       return next(uploadError);
     }
-    const files = req.files || [];
+    const files = uploadedFiles(req);
+    const mediaFiles = uploadedMediaFiles(req);
+    const musicFile = uploadedMusicFile(req);
+    const storedUrls = [];
+    let postSaved = false;
     try {
       const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
       const intent = typeof req.body.intent === 'string' ? req.body.intent : '';
@@ -542,18 +707,19 @@ app.post('/api/posts', authenticate, (req, res, next) => {
         removeUploadedFiles(files);
         return res.status(400).json({ message: 'Post media must be a valid list of uploaded files.' });
       }
-      const media = [...submittedMedia, ...files.map(toMediaItem)];
+      const media = [...submittedMedia];
       if (!media.length && req.body.mediaUrl) {
         media.push({ url: req.body.mediaUrl, mediaType: req.body.mediaType });
       }
-      if (!text && !media.length) {
-        return res.status(400).json({ message: 'Add a caption or choose a photo/video.' });
+      if (!text && !media.length && !mediaFiles.length && !musicFile) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Add a caption, photo/video, or audio.' });
       }
       if (text.length > 2200) {
         removeUploadedFiles(files);
         return res.status(400).json({ message: 'Captions are limited to 2,200 characters.' });
       }
-      if (media.length > 10 || media.some(item =>
+      if (media.length + mediaFiles.length > 10 || media.some(item =>
         !validMediaUrl(item.url) || !['image', 'video'].includes(item.mediaType))) {
         removeUploadedFiles(files);
         return res.status(400).json({ message: 'Posts can contain up to 10 supported photos or videos.' });
@@ -562,6 +728,10 @@ app.post('/api/posts', authenticate, (req, res, next) => {
       if (oversizedImage) {
         removeUploadedFiles(files);
         return res.status(413).json({ message: 'Photos must be 12 MB or smaller.' });
+      }
+      if (musicFile && musicFile.size > 20 * 1024 * 1024) {
+        removeUploadedFiles(files);
+        return res.status(413).json({ message: 'Audio must be 20 MB or smaller.' });
       }
       if (intent && !['question', 'celebration', 'support', 'sharing'].includes(intent)) {
         removeUploadedFiles(files);
@@ -578,6 +748,13 @@ app.post('/api/posts', authenticate, (req, res, next) => {
         removeUploadedFiles(files);
         return res.status(403).json({ message: 'Join this community before posting.' });
       }
+      for (const file of mediaFiles) {
+        const item = await toMediaItem(file);
+        media.push(item);
+        storedUrls.push(item.url);
+      }
+      const musicUrl = musicFile ? await storeUploadedFile(musicFile) : '';
+      if (musicUrl) storedUrls.push(musicUrl);
       const post = await Post.create({
         authorId: req.user._id,
         text,
@@ -585,15 +762,21 @@ app.post('/api/posts', authenticate, (req, res, next) => {
         media,
         mediaUrl: media[0]?.url || '',
         mediaType: media[0]?.mediaType || '',
+        musicUrl,
+        musicTitle: musicFile && typeof req.body.musicTitle === 'string'
+          ? req.body.musicTitle.trim().slice(0, 120)
+          : '',
         mediaAspect,
         mediaFilter,
         communityId,
         visibility: communityId ? 'community' : 'public'
       });
+      postSaved = true;
       await populatePost(post);
       return res.status(201).json({ post: { ...post.toObject(), commentCount: 0 } });
     } catch (error) {
       removeUploadedFiles(files);
+      if (!postSaved) await Promise.all(storedUrls.map(deleteStoredMedia));
       return next(error);
     }
   });
@@ -602,10 +785,14 @@ app.post('/api/posts', authenticate, (req, res, next) => {
 app.put('/api/posts/:id', authenticate, (req, res, next) => {
   uploadPostMedia(req, res, async uploadError => {
     if (uploadError) {
-      removeUploadedFiles(req.files || []);
+      removeUploadedFiles(uploadedFiles(req));
       return next(uploadError);
     }
-    const files = req.files || [];
+    const files = uploadedFiles(req);
+    const mediaFiles = uploadedMediaFiles(req);
+    const musicFile = uploadedMusicFile(req);
+    const storedUrls = [];
+    let postSaved = false;
     try {
       const post = await Post.findById(req.params.id);
       if (!post) {
@@ -632,14 +819,15 @@ app.put('/api/posts/:id', authenticate, (req, res, next) => {
         removeUploadedFiles(files);
         return res.status(400).json({ message: 'You can only keep media already attached to this post.' });
       }
-      const media = [...mediaToKeep, ...files.map(toMediaItem)];
+      const media = [...mediaToKeep];
       const text = typeof req.body.text === 'string' ? req.body.text.trim() : post.text;
       const intent = typeof req.body.intent === 'string' ? req.body.intent : post.intent;
-      if (!text && !media.length) {
+      if (!text && !media.length && !mediaFiles.length && !musicFile &&
+        (req.body.musicRemove === 'true' || !post.musicUrl)) {
         removeUploadedFiles(files);
-        return res.status(400).json({ message: 'Add a caption or media.' });
+        return res.status(400).json({ message: 'Add a caption, media, or audio.' });
       }
-      if (text.length > 2200 || media.length > 10 ||
+      if (text.length > 2200 || media.length + mediaFiles.length > 10 ||
         media.some(item => !validMediaUrl(item.url) || !['image', 'video'].includes(item.mediaType))) {
         removeUploadedFiles(files);
         return res.status(400).json({ message: 'Check the caption and choose up to 10 supported media files.' });
@@ -648,6 +836,10 @@ app.put('/api/posts/:id', authenticate, (req, res, next) => {
       if (oversizedImage) {
         removeUploadedFiles(files);
         return res.status(413).json({ message: 'Photos must be 12 MB or smaller.' });
+      }
+      if (musicFile && musicFile.size > 20 * 1024 * 1024) {
+        removeUploadedFiles(files);
+        return res.status(413).json({ message: 'Audio must be 20 MB or smaller.' });
       }
       if (intent && !['question', 'celebration', 'support', 'sharing'].includes(intent)) {
         removeUploadedFiles(files);
@@ -660,18 +852,38 @@ app.put('/api/posts/:id', authenticate, (req, res, next) => {
         removeUploadedFiles(files);
         return res.status(400).json({ message: 'Choose a valid media adjustment.' });
       }
+      for (const file of mediaFiles) {
+        const item = await toMediaItem(file);
+        media.push(item);
+        storedUrls.push(item.url);
+      }
       post.text = text;
       post.intent = intent;
       post.media = media;
       post.mediaUrl = media[0]?.url || '';
       post.mediaType = media[0]?.mediaType || '';
+      if (req.body.musicRemove === 'true') {
+        post.musicUrl = '';
+        post.musicTitle = '';
+      }
+      if (musicFile) {
+        post.musicUrl = await storeUploadedFile(musicFile);
+        storedUrls.push(post.musicUrl);
+        post.musicTitle = typeof req.body.musicTitle === 'string'
+          ? req.body.musicTitle.trim().slice(0, 120)
+          : '';
+      } else if (post.musicUrl && typeof req.body.musicTitle === 'string') {
+        post.musicTitle = req.body.musicTitle.trim().slice(0, 120);
+      }
       post.mediaAspect = mediaAspect;
       post.mediaFilter = mediaFilter;
       await post.save();
+      postSaved = true;
       await populatePost(post);
       return res.json({ post });
     } catch (error) {
       removeUploadedFiles(files);
+      if (!postSaved) await Promise.all(storedUrls.map(deleteStoredMedia));
       return next(error);
     }
   });
@@ -684,15 +896,17 @@ app.delete('/api/posts/:id', authenticate, async (req, res, next) => {
     if (String(post.authorId) !== String(req.user._id) && req.user.role !== 'moderator') {
       return res.status(403).json({ message: 'You cannot delete this post.' });
     }
+    const mediaUrls = new Set([
+      post.mediaUrl,
+      ...(post.media || []).map(item => item.url),
+      post.musicUrl
+    ].filter(Boolean));
     await Promise.all([
       Comment.deleteMany({ postId: post._id }),
       Report.deleteMany({ targetType: 'post', targetId: post._id })
     ]);
-    if (post.mediaUrl && validMediaUrl(post.mediaUrl)) {
-      const filePath = path.join(uploadsDir, path.basename(post.mediaUrl));
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    }
     await post.deleteOne();
+    await Promise.all([...mediaUrls].map(removeUnusedStoredMedia));
     return res.status(204).end();
   } catch (error) {
     return next(error);
@@ -1024,11 +1238,19 @@ app.get('/api/stories', authenticate, async (req, res, next) => {
       authorId: { $in: [req.user._id, ...req.user.following] },
       expiresAt: { $gt: new Date() }
     }).sort({ createdAt: 1 }).populate('authorId', 'name username avatarUrl isPrivate').lean();
+    const commentCounts = await StoryComment.aggregate([
+      { $match: { storyId: { $in: stories.map(story => story._id) } } },
+      { $group: { _id: '$storyId', count: { $sum: 1 } } }
+    ]);
+    const commentCountById = new Map(commentCounts.map(item => [String(item._id), item.count]));
     return res.json({
-      stories: stories.map(({ viewers = [], ...story }) => ({
+      stories: stories.map(({ viewers = [], likes = [], ...story }) => ({
         ...story,
         viewerCount: viewers.length,
-        viewedByMe: viewers.some(id => String(id) === String(req.user._id))
+        viewedByMe: viewers.some(id => String(id) === String(req.user._id)),
+        likeCount: likes.length,
+        likedByMe: likes.some(id => String(id) === String(req.user._id)),
+        commentCount: commentCountById.get(String(story._id)) || 0,
       }))
     });
   } catch (error) {
@@ -1037,32 +1259,56 @@ app.get('/api/stories', authenticate, async (req, res, next) => {
 });
 
 app.post('/api/stories', authenticate, (req, res, next) => {
-  uploadMedia(req, res, async uploadError => {
-    if (uploadError) return next(uploadError);
+  uploadStoryMedia(req, res, async uploadError => {
+    if (uploadError) {
+      removeUploadedFiles(uploadedFiles(req));
+      return next(uploadError);
+    }
+    const mediaFile = uploadedMediaFiles(req)[0];
+    const musicFile = uploadedMusicFile(req);
+    const files = uploadedFiles(req);
+    const storedUrls = [];
+    let storySaved = false;
     try {
       const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
       if (text.length > 300) {
-        removeUploadedFiles(req.file ? [req.file] : []);
+        removeUploadedFiles(files);
         return res.status(400).json({ message: 'Status text is limited to 300 characters.' });
       }
-      if (!text && !req.file) {
-        return res.status(400).json({ message: 'Add a status message or choose a photo/video.' });
+      if (!text && !mediaFile && !musicFile) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Add a status, photo/video, or audio.' });
       }
-      if (req.file && imageTypes.has(req.file.mimetype) && req.file.size > 12 * 1024 * 1024) {
-        removeUploadedFiles([req.file]);
+      if (mediaFile && imageTypes.has(mediaFile.mimetype) && mediaFile.size > 12 * 1024 * 1024) {
+        removeUploadedFiles(files);
         return res.status(413).json({ message: 'Photos must be 12 MB or smaller.' });
       }
+      if (musicFile && musicFile.size > 20 * 1024 * 1024) {
+        removeUploadedFiles(files);
+        return res.status(413).json({ message: 'Audio must be 20 MB or smaller.' });
+      }
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const mediaUrl = mediaFile ? await storeUploadedFile(mediaFile, expiresAt) : '';
+      if (mediaUrl) storedUrls.push(mediaUrl);
+      const musicUrl = musicFile ? await storeUploadedFile(musicFile, expiresAt) : '';
+      if (musicUrl) storedUrls.push(musicUrl);
       const story = await Story.create({
         authorId: req.user._id,
         text,
-        mediaUrl: req.file ? `/uploads/${req.file.filename}` : '',
-        mediaType: req.file ? (imageTypes.has(req.file.mimetype) ? 'image' : 'video') : '',
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+        mediaUrl,
+        mediaType: mediaFile ? (imageTypes.has(mediaFile.mimetype) ? 'image' : 'video') : '',
+        musicUrl,
+        musicTitle: musicFile && typeof req.body.musicTitle === 'string'
+          ? req.body.musicTitle.trim().slice(0, 120)
+          : '',
+        expiresAt
       });
+      storySaved = true;
       await story.populate('authorId', 'name username avatarUrl');
       return res.status(201).json({ story });
     } catch (error) {
-      removeUploadedFiles(req.file ? [req.file] : []);
+      removeUploadedFiles(files);
+      if (!storySaved) await Promise.all(storedUrls.map(deleteStoredMedia));
       return next(error);
     }
   });
@@ -1072,8 +1318,7 @@ app.post('/api/stories/:id/view', authenticate, async (req, res, next) => {
   try {
     const story = await Story.findOne({ _id: req.params.id, expiresAt: { $gt: new Date() } });
     if (!story) return res.status(404).json({ message: 'This status has expired or is unavailable.' });
-    if (String(story.authorId) !== String(req.user._id) &&
-      !req.user.following.some(id => String(id) === String(story.authorId))) {
+    if (!canViewStory(req.user, story)) {
       return res.status(403).json({ message: 'Follow this member to view their status.' });
     }
     if (String(story.authorId) !== String(req.user._id)) {
@@ -1085,10 +1330,101 @@ app.post('/api/stories/:id/view', authenticate, async (req, res, next) => {
   }
 });
 
+app.post('/api/stories/:id/like', authenticate, async (req, res, next) => {
+  try {
+    const story = await Story.findOne({
+      _id: req.params.id,
+      expiresAt: { $gt: new Date() }
+    }).select('authorId likes');
+    if (!story) return res.status(404).json({ message: 'This status has expired or is unavailable.' });
+    if (!canViewStory(req.user, story)) {
+      return res.status(403).json({ message: 'Follow this member to interact with their status.' });
+    }
+    const alreadyLiked = story.likes.some(id => String(id) === String(req.user._id));
+    if (alreadyLiked) {
+      await Story.updateOne({ _id: story._id }, { $pull: { likes: req.user._id } });
+      await Notification.deleteMany({
+        recipientId: story.authorId,
+        actorId: req.user._id,
+        type: 'story_like',
+        entityId: story._id
+      });
+    } else {
+      await Story.updateOne({ _id: story._id }, { $addToSet: { likes: req.user._id } });
+      await notify(story.authorId, req.user._id, 'story_like', story._id);
+    }
+    const updatedStory = await Story.findById(story._id).select('likes').lean();
+    return res.json({
+      likedByMe: !alreadyLiked,
+      likeCount: updatedStory.likes.length
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get('/api/stories/:id/comments', authenticate, async (req, res, next) => {
+  try {
+    const story = await Story.findOne({
+      _id: req.params.id,
+      expiresAt: { $gt: new Date() }
+    }).select('authorId');
+    if (!story) return res.status(404).json({ message: 'This status has expired or is unavailable.' });
+    if (!canViewStory(req.user, story)) {
+      return res.status(403).json({ message: 'Follow this member to view their status comments.' });
+    }
+    const [comments, commentCount] = await Promise.all([
+      StoryComment.find({ storyId: story._id })
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .populate('authorId', 'name username avatarUrl')
+        .lean(),
+      StoryComment.countDocuments({ storyId: story._id })
+    ]);
+    return res.json({ comments: comments.reverse(), commentCount });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post('/api/stories/:id/comments', authenticate, async (req, res, next) => {
+  try {
+    const body = typeof req.body.body === 'string' ? req.body.body.trim() : '';
+    if (!body || body.length > 500) {
+      return res.status(400).json({ message: 'Story comments must be 1–500 characters.' });
+    }
+    const story = await Story.findOne({
+      _id: req.params.id,
+      expiresAt: { $gt: new Date() }
+    }).select('authorId expiresAt');
+    if (!story) return res.status(404).json({ message: 'This status has expired or is unavailable.' });
+    if (!canViewStory(req.user, story)) {
+      return res.status(403).json({ message: 'Follow this member to comment on their status.' });
+    }
+    const comment = await StoryComment.create({
+      storyId: story._id,
+      authorId: req.user._id,
+      body,
+      expiresAt: story.expiresAt
+    });
+    await comment.populate('authorId', 'name username avatarUrl');
+    await notify(story.authorId, req.user._id, 'story_comment', story._id);
+    return res.status(201).json({
+      comment: comment.toObject(),
+      commentCount: await StoryComment.countDocuments({ storyId: story._id })
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 app.delete('/api/stories/:id', authenticate, async (req, res, next) => {
   try {
-    const result = await Story.deleteOne({ _id: req.params.id, authorId: req.user._id });
-    if (!result.deletedCount) return res.status(404).json({ message: 'Status not found.' });
+    const story = await Story.findOne({ _id: req.params.id, authorId: req.user._id });
+    if (!story) return res.status(404).json({ message: 'Status not found.' });
+    await story.deleteOne();
+    await StoryComment.deleteMany({ storyId: story._id });
+    await Promise.all([story.mediaUrl, story.musicUrl].filter(Boolean).map(removeUnusedStoredMedia));
     return res.status(204).end();
   } catch (error) {
     return next(error);
@@ -1169,6 +1505,17 @@ app.post('/api/conversations', authenticate, async (req, res, next) => {
 
 app.get('/api/conversations/:id/messages', authenticate, async (req, res, next) => {
   try {
+    let cursor = null;
+    if (typeof req.query.after === 'string') {
+      if (!mongoose.isValidObjectId(req.query.after)) {
+        return res.status(400).json({ message: 'Message cursor is invalid.' });
+      }
+      cursor = await Message.findOne({
+        _id: req.query.after,
+        conversationId: req.params.id
+      }).select('_id createdAt');
+      if (!cursor) return res.status(400).json({ message: 'Message cursor is no longer available.' });
+    }
     await Conversation.updateOne({
       _id: req.params.id, participants: req.user._id
     }, { $pull: { typingUsers: { expiresAt: { $lte: new Date() } } } });
@@ -1189,17 +1536,37 @@ app.get('/api/conversations/:id/messages', authenticate, async (req, res, next) 
       entityId: conversation._id,
       readAt: { $exists: false }
     }, { $set: { readAt: new Date() } });
-    const messages = await Message.find({ conversationId: conversation._id })
-      .sort({ createdAt: -1 })
-      .limit(100)
+    const messageQuery = cursor
+      ? Message.find({
+        conversationId: conversation._id,
+        $or: [
+          { createdAt: { $gt: cursor.createdAt } },
+          { createdAt: cursor.createdAt, _id: { $gt: cursor._id } }
+        ]
+      }).sort({ createdAt: 1, _id: 1 }).limit(100)
+      : Message.find({ conversationId: conversation._id })
+        .sort({ createdAt: -1, _id: -1 }).limit(100);
+    const [messages, lastOwnMessage] = await Promise.all([
+      messageQuery
       .populate('senderId', 'name username avatarUrl')
       .populate({
         path: 'replyTo',
         select: 'text mediaUrl mediaType senderId createdAt',
         populate: { path: 'senderId', select: 'name username avatarUrl' }
       })
-      .lean();
-    return res.json({ conversation, messages: messages.reverse() });
+      .lean(),
+      Message.findOne({ conversationId: conversation._id, senderId: req.user._id })
+        .sort({ createdAt: -1, _id: -1 })
+        .select('_id readBy')
+        .lean()
+    ]);
+    if (!cursor) messages.reverse();
+    return res.json({
+      conversation,
+      messages,
+      lastOwnMessageId: lastOwnMessage?._id || null,
+      lastOwnMessageReadBy: lastOwnMessage?.readBy || []
+    });
   } catch (error) {
     return next(error);
   }
@@ -1209,6 +1576,7 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
   uploadMessageMedia(req, res, async uploadError => {
     if (uploadError) return next(uploadError);
     let messageSaved = false;
+    let storedMediaUrl = '';
     try {
       const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
       if (!text && !req.file) {
@@ -1252,7 +1620,8 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
           return res.status(400).json({ message: 'The message you are replying to is unavailable.' });
         }
       }
-      const mediaUrl = req.file ? `/uploads/${req.file.filename}` : '';
+      const mediaUrl = req.file ? await storeUploadedFile(req.file) : '';
+      storedMediaUrl = mediaUrl;
       const mediaType = req.file ? (imageTypes.has(req.file.mimetype) ? 'image' : 'video') : '';
       const message = await Message.create({
         conversationId: conversation._id,
@@ -1279,7 +1648,10 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
       ]);
       return res.status(201).json({ message });
     } catch (error) {
-      if (!messageSaved) removeUploadedFiles(req.file ? [req.file] : []);
+      if (!messageSaved) {
+        removeUploadedFiles(req.file ? [req.file] : []);
+        if (storedMediaUrl) await deleteStoredMedia(storedMediaUrl);
+      }
       return next(error);
     }
   });
@@ -1545,6 +1917,11 @@ async function connectToDatabase() {
     uri.searchParams.set('authSource', 'admin');
   }
   await mongoose.connect(uri.toString());
+  mediaBucket = new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'media' });
+  await mongoose.connection.db.collection('media.files').createIndex(
+    { 'metadata.expiresAt': 1 },
+    { expireAfterSeconds: 0, name: 'media_expiration' }
+  );
   await User.updateMany(
     { $or: [{ nameLower: { $exists: false } }, { nameLower: '' }, { isPrivate: { $exists: false } }] },
     [{

@@ -63,13 +63,15 @@ const postSchema = new Schema({
   media: { type: [mediaItemSchema], default: [] },
   mediaAspect: { type: String, enum: ['original', 'square', 'portrait'], default: 'original' },
   mediaFilter: { type: String, enum: ['none', 'warm', 'mono', 'bright'], default: 'none' },
+  musicUrl: { type: String, default: '' },
+  musicTitle: { type: String, maxlength: 120, default: '' },
   visibility: { type: String, enum: ['public', 'community'], default: 'public' },
   likes: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   bookmarkedBy: [{ type: Schema.Types.ObjectId, ref: 'User' }]
 }, { timestamps: true });
 
 postSchema.pre('validate', function validatePost(next) {
-  if (!this.text?.trim() && !this.mediaUrl && !this.media?.length) {
+  if (!this.text?.trim() && !this.mediaUrl && !this.media?.length && !this.musicUrl) {
     this.invalidate('text', 'A post needs a caption or media.');
   }
   next();
@@ -91,6 +93,9 @@ const storySchema = new Schema({
   text: { type: String, trim: true, maxlength: 300, default: '' },
   mediaUrl: { type: String, default: '' },
   mediaType: { type: String, enum: ['image', 'video', ''], default: '' },
+  musicUrl: { type: String, default: '' },
+  musicTitle: { type: String, maxlength: 120, default: '' },
+  likes: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   viewers: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   expiresAt: { type: Date, required: true, index: { expires: 0 } }
 }, { timestamps: true });
@@ -102,10 +107,17 @@ const commentSchema = new Schema({
   parentCommentId: { type: Schema.Types.ObjectId, ref: 'Comment', default: null }
 }, { timestamps: true });
 
+const storyCommentSchema = new Schema({
+  storyId: { type: Schema.Types.ObjectId, ref: 'Story', required: true },
+  authorId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  body: { type: String, required: true, maxlength: 500 },
+  expiresAt: { type: Date, required: true, index: { expires: 0 } }
+}, { timestamps: true });
+
 const notificationSchema = new Schema({
   recipientId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
   actorId: { type: Schema.Types.ObjectId, ref: 'User' },
-  type: { type: String, enum: ['like', 'comment', 'follow', 'follow_request', 'follow_accepted', 'message', 'community'] },
+  type: { type: String, enum: ['like', 'comment', 'follow', 'follow_request', 'follow_accepted', 'message', 'community', 'story_like', 'story_comment'] },
   entityId: Schema.Types.ObjectId,
   readAt: Date
 }, { timestamps: true });
@@ -141,13 +153,16 @@ const messageSchema = new Schema({
 }, { timestamps: true });
 
 conversationSchema.index({ participants: 1, lastMessageAt: -1 });
-messageSchema.index({ conversationId: 1, createdAt: 1 });
+messageSchema.index({ conversationId: 1, createdAt: 1, _id: 1 });
+messageSchema.index({ conversationId: 1, senderId: 1, readBy: 1 });
 storySchema.index({ authorId: 1, expiresAt: 1 });
+storyCommentSchema.index({ storyId: 1, createdAt: -1 });
 
 export const User = model('User', userSchema);
 export const Community = model('Community', communitySchema);
 export const Post = model('Post', postSchema);
 export const Comment = model('Comment', commentSchema);
+export const StoryComment = model('StoryComment', storyCommentSchema);
 export const FollowRequest = model('FollowRequest', followRequestSchema);
 export const Story = model('Story', storySchema);
 export const Notification = model('Notification', notificationSchema);
