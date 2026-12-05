@@ -766,15 +766,20 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
   }
 
   function likeFromDoubleTap(event, index) {
-    if (event.target instanceof Element && event.target.closest('video')) return;
     if (!liked && !busy) toggleAction('like');
     setDoubleTapHeartIndex(index);
     window.clearTimeout(doubleTapTimer.current);
     doubleTapTimer.current = window.setTimeout(() => setDoubleTapHeartIndex(-1), 700);
   }
 
+  function isVideoControlTap(event) {
+    if (!(event.target instanceof HTMLVideoElement) || !event.target.controls) return false;
+    const bounds = event.target.getBoundingClientRect();
+    return event.clientY >= bounds.bottom - 48;
+  }
+
   function handleMediaPointerUp(event, index) {
-    if (event.pointerType !== 'touch' || (event.target instanceof Element && event.target.closest('video'))) return;
+    if (event.pointerType !== 'touch' || isVideoControlTap(event)) return;
     const now = Date.now();
     if (lastTouchTapIndex.current === index && now - lastTouchTapAt.current < 350) {
       lastTouchTapAt.current = 0;
@@ -788,7 +793,7 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
   }
 
   function handleMediaDoubleClick(event, index) {
-    if (Date.now() - lastTouchLikeAt.current < 500) return;
+    if (isVideoControlTap(event) || Date.now() - lastTouchLikeAt.current < 500) return;
     likeFromDoubleTap(event, index);
   }
 
