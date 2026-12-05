@@ -12,7 +12,9 @@ import jsonwebtoken from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import morgan from 'morgan';
 import multer from 'multer';
-import { Comment, Community, Conversation, Message, Notification, Post, Report, User } from './models.js';
+import {
+  Comment, Community, Conversation, FollowRequest, Message, Notification, Post, Report, Story, User
+} from './models.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -67,6 +69,8 @@ const createUpload = (types, maxSize) => multer({
 });
 const uploadMedia = createUpload(allowedTypes, 50 * 1024 * 1024).single('media');
 const uploadAvatar = createUpload(imageTypes, 12 * 1024 * 1024).single('media');
+const uploadPostMedia = createUpload(allowedTypes, 50 * 1024 * 1024).array('media', 10);
+const uploadMessageMedia = createUpload(allowedTypes, 50 * 1024 * 1024).single('media');
 
 app.use(cors({ origin: process.env.CLIENT_URL || 'http://localhost:5173' }));
 app.use(express.json({ limit: '1mb' }));
@@ -88,13 +92,14 @@ const cleanUser = user => ({
   bio: user.bio,
   interests: user.interests || [],
   avatarUrl: user.avatarUrl || '',
+  isPrivate: Boolean(user.isPrivate),
   followersCount: user.followers?.length || 0,
   followingCount: user.following?.length || 0
 });
 
 const populatePost = async post => {
   await post.populate([
-    { path: 'authorId', select: 'name username avatarUrl' },
+    { path: 'authorId', select: 'name username avatarUrl isPrivate' },
     { path: 'communityId', select: 'slug name' }
   ]);
   return post;
@@ -134,6 +139,35 @@ function notify(recipientId, actorId, type, entityId) {
 
 function validMediaUrl(url) {
   return typeof url === 'string' && /^\/uploads\/[a-f0-9-]+\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(url);
+}
+
+function canViewUserContent(viewer, author) {
+  return String(viewer._id) === String(author._id) || !author.isPrivate ||
+    viewer.following.some(id => String(id) === String(author._id));
+}
+
+function removeUploadedFiles(files = []) {
+  for (const file of files) {
+    if (file?.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+  }
+}
+
+function parseMediaList(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function toMediaItem(file) {
+  return {
+    url: `/uploads/${file.filename}`,
+    mediaType: imageTypes.has(file.mimetype) ? 'image' : 'video'
+  };
 }
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
@@ -349,20 +383,39 @@ app.post('/api/users/me/avatar', authenticate, (req, res, next) => {
 
 app.put('/api/users/me', authenticate, async (req, res, next) => {
   try {
-    const { name, bio, interests } = req.body;
+    const { name, bio, interests, isPrivate } = req.body;
     if (typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ message: 'Name is required.' });
     }
     if (name.trim().length > 80 || (typeof bio === 'string' && bio.length > 300)) {
       return res.status(400).json({ message: 'Name or bio is too long.' });
     }
+    const becamePublic = req.user.isPrivate && isPrivate === false;
     req.user.name = name.trim();
     req.user.bio = typeof bio === 'string' ? bio.trim() : '';
+    if (typeof isPrivate === 'boolean') req.user.isPrivate = isPrivate;
     req.user.interests = Array.isArray(interests)
       ? [...new Set(interests.map(item => String(item).trim()).filter(Boolean))].slice(0, 12)
       : [];
     await req.user.save();
-    return res.json({ user: cleanUser(req.user) });
+    if (becamePublic) {
+      const pendingRequests = await FollowRequest.find({ toUserId: req.user._id, status: 'pending' });
+      if (pendingRequests.length) {
+        const requesterIds = pendingRequests.map(item => item.fromUserId);
+        await Promise.all([
+          User.updateOne({ _id: req.user._id }, { $addToSet: { followers: { $each: requesterIds } } }),
+          User.updateMany({ _id: { $in: requesterIds } }, { $addToSet: { following: req.user._id } }),
+          FollowRequest.updateMany(
+            { toUserId: req.user._id, status: 'pending' },
+            { $set: { status: 'accepted' } }
+          )
+        ]);
+        await Promise.all(pendingRequests.map(item =>
+          notify(item.fromUserId, req.user._id, 'follow_accepted', req.user._id)));
+      }
+    }
+    const savedUser = await User.findById(req.user._id);
+    return res.json({ user: cleanUser(savedUser) });
   } catch (error) {
     return next(error);
   }
@@ -372,23 +425,33 @@ app.get('/api/posts', authenticate, async (req, res, next) => {
   try {
     const page = Math.max(0, Number.parseInt(req.query.page, 10) || 0);
     const memberships = await Community.find({ 'members.userId': req.user._id }).select('_id').lean();
+    const visibleAuthors = await User.find({
+      $or: [
+        { isPrivate: false },
+        { _id: req.user._id },
+        { _id: { $in: req.user.following } }
+      ]
+    }).distinct('_id');
     const visible = [
       { visibility: 'public' },
       { visibility: 'community', communityId: { $in: memberships.map(item => item._id) } }
     ];
     const query = { $or: visible };
+    query.authorId = { $in: visibleAuthors };
     if (req.query.feed === 'following') {
       query.authorId = { $in: req.user.following };
     }
     if (req.query.authorId && mongoose.isValidObjectId(req.query.authorId)) {
-      query.authorId = req.query.authorId;
+      const authorIsVisible = visibleAuthors.some(id => String(id) === String(req.query.authorId));
+      query.authorId = authorIsVisible ? req.query.authorId : null;
     }
     if (typeof req.query.q === 'string' && req.query.q.trim()) {
-      const escaped = req.query.q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      query.text = { $regex: escaped, $options: 'i' };
+      query.$text = { $search: req.query.q.trim() };
     }
-    const posts = await Post.find(query)
-      .sort({ createdAt: -1 })
+    const postQuery = Post.find(query);
+    if (query.$text) postQuery.sort({ score: { $meta: 'textScore' }, createdAt: -1 });
+    else postQuery.sort({ createdAt: -1 });
+    const posts = await postQuery
       .skip(page * 20)
       .limit(21)
       .populate('authorId', 'name username avatarUrl')
@@ -418,7 +481,14 @@ app.get('/api/posts', authenticate, async (req, res, next) => {
 
 app.get('/api/posts/saved', authenticate, async (req, res, next) => {
   try {
-    const posts = await Post.find({ bookmarkedBy: req.user._id })
+    const visibleAuthors = await User.find({
+      $or: [
+        { isPrivate: false },
+        { _id: req.user._id },
+        { _id: { $in: req.user.following } }
+      ]
+    }).distinct('_id');
+    const posts = await Post.find({ bookmarkedBy: req.user._id, authorId: { $in: visibleAuthors } })
       .sort({ createdAt: -1 })
       .populate('authorId', 'name username avatarUrl')
       .populate('communityId', 'slug name');
@@ -431,9 +501,12 @@ app.get('/api/posts/saved', authenticate, async (req, res, next) => {
 app.get('/api/posts/:id', authenticate, async (req, res, next) => {
   try {
     const post = await Post.findById(req.params.id)
-      .populate('authorId', 'name username avatarUrl')
+      .populate('authorId', 'name username avatarUrl isPrivate')
       .populate('communityId', 'slug name');
     if (!post) return res.status(404).json({ message: 'Post not found.' });
+    if (!canViewUserContent(req.user, post.authorId)) {
+      return res.status(403).json({ message: 'Follow this private account to view the post.' });
+    }
     if (post.visibility === 'community' && !await Community.exists({
       _id: post.communityId,
       'members.userId': req.user._id
@@ -453,59 +526,155 @@ app.get('/api/posts/:id', authenticate, async (req, res, next) => {
   }
 });
 
-app.post('/api/posts', authenticate, async (req, res, next) => {
-  try {
-    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
-    const intent = typeof req.body.intent === 'string' ? req.body.intent : '';
-    const mediaUrl = req.body.mediaUrl || '';
-    const mediaType = req.body.mediaType || '';
-    const communityId = req.body.communityId || null;
-    if (!text && !mediaUrl) {
-      return res.status(400).json({ message: 'Add a caption or choose a photo/video.' });
+app.post('/api/posts', authenticate, (req, res, next) => {
+  uploadPostMedia(req, res, async uploadError => {
+    if (uploadError) {
+      removeUploadedFiles(req.files || []);
+      return next(uploadError);
     }
-    if (text.length > 2200) return res.status(400).json({ message: 'Captions are limited to 2,200 characters.' });
-    if (intent && !['question', 'celebration', 'support', 'sharing'].includes(intent)) {
-      return res.status(400).json({ message: 'Choose a valid post context.' });
+    const files = req.files || [];
+    try {
+      const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+      const intent = typeof req.body.intent === 'string' ? req.body.intent : '';
+      const communityId = req.body.communityId || null;
+      const submittedMedia = parseMediaList(req.body.media);
+      if (submittedMedia === null) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Post media must be a valid list of uploaded files.' });
+      }
+      const media = [...submittedMedia, ...files.map(toMediaItem)];
+      if (!media.length && req.body.mediaUrl) {
+        media.push({ url: req.body.mediaUrl, mediaType: req.body.mediaType });
+      }
+      if (!text && !media.length) {
+        return res.status(400).json({ message: 'Add a caption or choose a photo/video.' });
+      }
+      if (text.length > 2200) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Captions are limited to 2,200 characters.' });
+      }
+      if (media.length > 10 || media.some(item =>
+        !validMediaUrl(item.url) || !['image', 'video'].includes(item.mediaType))) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Posts can contain up to 10 supported photos or videos.' });
+      }
+      const oversizedImage = files.find(file => imageTypes.has(file.mimetype) && file.size > 12 * 1024 * 1024);
+      if (oversizedImage) {
+        removeUploadedFiles(files);
+        return res.status(413).json({ message: 'Photos must be 12 MB or smaller.' });
+      }
+      if (intent && !['question', 'celebration', 'support', 'sharing'].includes(intent)) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Choose a valid post context.' });
+      }
+      const mediaAspect = req.body.mediaAspect || 'original';
+      const mediaFilter = req.body.mediaFilter || 'none';
+      if (!['original', 'square', 'portrait'].includes(mediaAspect) ||
+        !['none', 'warm', 'mono', 'bright'].includes(mediaFilter)) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Choose a valid media adjustment.' });
+      }
+      if (communityId && !await Community.exists({ _id: communityId, 'members.userId': req.user._id })) {
+        removeUploadedFiles(files);
+        return res.status(403).json({ message: 'Join this community before posting.' });
+      }
+      const post = await Post.create({
+        authorId: req.user._id,
+        text,
+        intent,
+        media,
+        mediaUrl: media[0]?.url || '',
+        mediaType: media[0]?.mediaType || '',
+        mediaAspect,
+        mediaFilter,
+        communityId,
+        visibility: communityId ? 'community' : 'public'
+      });
+      await populatePost(post);
+      return res.status(201).json({ post: { ...post.toObject(), commentCount: 0 } });
+    } catch (error) {
+      removeUploadedFiles(files);
+      return next(error);
     }
-    if (mediaUrl && (!validMediaUrl(mediaUrl) || !['image', 'video'].includes(mediaType))) {
-      return res.status(400).json({ message: 'Upload a supported photo or video before posting.' });
-    }
-    if (communityId && !await Community.exists({ _id: communityId, 'members.userId': req.user._id })) {
-      return res.status(403).json({ message: 'Join this community before posting.' });
-    }
-    const post = await Post.create({
-      authorId: req.user._id,
-      text,
-      intent,
-      mediaUrl,
-      mediaType,
-      communityId,
-      visibility: communityId ? 'community' : 'public'
-    });
-    await populatePost(post);
-    return res.status(201).json({ post: { ...post.toObject(), commentCount: 0 } });
-  } catch (error) {
-    return next(error);
-  }
+  });
 });
 
-app.put('/api/posts/:id', authenticate, async (req, res, next) => {
-  try {
-    const post = await Post.findById(req.params.id);
-    if (!post) return res.status(404).json({ message: 'Post not found.' });
-    if (String(post.authorId) !== String(req.user._id) && req.user.role !== 'moderator') {
-      return res.status(403).json({ message: 'You cannot edit this post.' });
+app.put('/api/posts/:id', authenticate, (req, res, next) => {
+  uploadPostMedia(req, res, async uploadError => {
+    if (uploadError) {
+      removeUploadedFiles(req.files || []);
+      return next(uploadError);
     }
-    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
-    if (!text && !post.mediaUrl) return res.status(400).json({ message: 'Add a caption or media.' });
-    if (text.length > 2200) return res.status(400).json({ message: 'Captions are limited to 2,200 characters.' });
-    post.text = text;
-    await post.save();
-    await populatePost(post);
-    return res.json({ post });
-  } catch (error) {
-    return next(error);
-  }
+    const files = req.files || [];
+    try {
+      const post = await Post.findById(req.params.id);
+      if (!post) {
+        removeUploadedFiles(files);
+        return res.status(404).json({ message: 'Post not found.' });
+      }
+      if (String(post.authorId) !== String(req.user._id) && req.user.role !== 'moderator') {
+        removeUploadedFiles(files);
+        return res.status(403).json({ message: 'You cannot edit this post.' });
+      }
+      const currentMedia = post.media?.length
+        ? post.media.map(item => ({ url: item.url, mediaType: item.mediaType }))
+        : post.mediaUrl ? [{ url: post.mediaUrl, mediaType: post.mediaType }] : [];
+      const keepMedia = parseMediaList(req.body.mediaKeep);
+      if (keepMedia === null) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'The selected post media is invalid.' });
+      }
+      const mediaToKeep = req.body.mediaKeep === undefined
+        ? currentMedia
+        : keepMedia;
+      if (mediaToKeep.some(item => !currentMedia.some(existing =>
+        existing.url === item.url && existing.mediaType === item.mediaType))) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'You can only keep media already attached to this post.' });
+      }
+      const media = [...mediaToKeep, ...files.map(toMediaItem)];
+      const text = typeof req.body.text === 'string' ? req.body.text.trim() : post.text;
+      const intent = typeof req.body.intent === 'string' ? req.body.intent : post.intent;
+      if (!text && !media.length) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Add a caption or media.' });
+      }
+      if (text.length > 2200 || media.length > 10 ||
+        media.some(item => !validMediaUrl(item.url) || !['image', 'video'].includes(item.mediaType))) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Check the caption and choose up to 10 supported media files.' });
+      }
+      const oversizedImage = files.find(file => imageTypes.has(file.mimetype) && file.size > 12 * 1024 * 1024);
+      if (oversizedImage) {
+        removeUploadedFiles(files);
+        return res.status(413).json({ message: 'Photos must be 12 MB or smaller.' });
+      }
+      if (intent && !['question', 'celebration', 'support', 'sharing'].includes(intent)) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Choose a valid post context.' });
+      }
+      const mediaAspect = req.body.mediaAspect || post.mediaAspect || 'original';
+      const mediaFilter = req.body.mediaFilter || post.mediaFilter || 'none';
+      if (!['original', 'square', 'portrait'].includes(mediaAspect) ||
+        !['none', 'warm', 'mono', 'bright'].includes(mediaFilter)) {
+        removeUploadedFiles(files);
+        return res.status(400).json({ message: 'Choose a valid media adjustment.' });
+      }
+      post.text = text;
+      post.intent = intent;
+      post.media = media;
+      post.mediaUrl = media[0]?.url || '';
+      post.mediaType = media[0]?.mediaType || '';
+      post.mediaAspect = mediaAspect;
+      post.mediaFilter = mediaFilter;
+      await post.save();
+      await populatePost(post);
+      return res.json({ post });
+    } catch (error) {
+      removeUploadedFiles(files);
+      return next(error);
+    }
+  });
 });
 
 app.delete('/api/posts/:id', authenticate, async (req, res, next) => {
@@ -534,6 +703,10 @@ app.get('/api/posts/:id/comments', authenticate, async (req, res, next) => {
   try {
     const post = await Post.findById(req.params.id).select('_id visibility communityId authorId');
     if (!post) return res.status(404).json({ message: 'Post not found.' });
+    const author = await User.findById(post.authorId).select('_id isPrivate');
+    if (!author || !canViewUserContent(req.user, author)) {
+      return res.status(403).json({ message: 'Follow this private account to view its comments.' });
+    }
     if (post.visibility === 'community' && !await Community.exists({
       _id: post.communityId,
       'members.userId': req.user._id
@@ -556,6 +729,10 @@ app.post('/api/posts/:id/comments', authenticate, async (req, res, next) => {
     if (body.length > 1000) return res.status(400).json({ message: 'Comments are limited to 1,000 characters.' });
     const post = await Post.findById(req.params.id);
     if (!post) return res.status(404).json({ message: 'Post not found.' });
+    const author = await User.findById(post.authorId).select('_id isPrivate');
+    if (!author || !canViewUserContent(req.user, author)) {
+      return res.status(403).json({ message: 'Follow this private account to comment.' });
+    }
     const parentCommentId = req.body.parentCommentId || null;
     if (parentCommentId) {
       const parent = await Comment.findOne({ _id: parentCommentId, postId: post._id });
@@ -579,6 +756,10 @@ app.post('/api/posts/:id/:action', authenticate, async (req, res, next) => {
   try {
     const post = await Post.findById(req.params.id);
     if (!post) return res.status(404).json({ message: 'Post not found.' });
+    const author = await User.findById(post.authorId).select('_id isPrivate');
+    if (!author || !canViewUserContent(req.user, author)) {
+      return res.status(403).json({ message: 'Follow this private account to interact with the post.' });
+    }
     const field = req.params.action === 'like'
       ? 'likes'
       : req.params.action === 'bookmark'
@@ -631,18 +812,29 @@ app.delete('/api/comments/:id', authenticate, async (req, res, next) => {
 app.get('/api/users/search', authenticate, async (req, res, next) => {
   try {
     const term = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escaped = term.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const users = await User.find(term ? {
       $or: [
-        { name: { $regex: escaped, $options: 'i' } },
-        { username: { $regex: escaped, $options: 'i' } }
+        { nameLower: { $regex: `^${escaped}` } },
+        { username: { $regex: `^${escaped}` } }
       ],
       _id: { $ne: req.user._id }
-    } : { _id: { $ne: req.user._id } }).limit(24);
+    } : { _id: { $ne: req.user._id } })
+      .sort(term ? { nameLower: 1, username: 1 } : { createdAt: -1 })
+      .limit(24)
+      .lean();
+    const requestTargets = users.length
+      ? await FollowRequest.find({
+        fromUserId: req.user._id,
+        toUserId: { $in: users.map(user => user._id) },
+        status: 'pending'
+      }).distinct('toUserId')
+      : [];
     return res.json({
       users: users.map(user => ({
         ...cleanUser(user),
-        isFollowing: req.user.following.some(id => String(id) === String(user._id))
+        isFollowing: req.user.following.some(id => String(id) === String(user._id)),
+        followRequested: requestTargets.some(id => String(id) === String(user._id))
       }))
     });
   } catch (error) {
@@ -654,18 +846,26 @@ app.get('/api/users/:username', authenticate, async (req, res, next) => {
   try {
     const user = await User.findOne({ username: req.params.username.toLowerCase() });
     if (!user) return res.status(404).json({ message: 'User not found.' });
-    const posts = await Post.find({
-      authorId: user._id,
-      $or: [
-        { visibility: 'public' },
-        { visibility: 'community', communityId: { $in: (await Community.find({ 'members.userId': req.user._id }).distinct('_id')) } }
-      ]
-    }).sort({ createdAt: -1 }).populate('authorId', 'name username avatarUrl').populate('communityId', 'slug name');
+    const canView = canViewUserContent(req.user, user);
+    const posts = canView
+      ? await Post.find({
+        authorId: user._id,
+        $or: [
+          { visibility: 'public' },
+          { visibility: 'community', communityId: { $in: (await Community.find({ 'members.userId': req.user._id }).distinct('_id')) } }
+        ]
+      }).sort({ createdAt: -1 }).populate('authorId', 'name username avatarUrl').populate('communityId', 'slug name')
+      : [];
+    const followRequested = await FollowRequest.exists({
+      fromUserId: req.user._id, toUserId: user._id, status: 'pending'
+    });
     return res.json({
       user: {
         ...cleanUser(user),
         isFollowing: req.user.following.some(id => String(id) === String(user._id)),
-        isSelf: String(req.user._id) === String(user._id)
+        followRequested: Boolean(followRequested),
+        isSelf: String(req.user._id) === String(user._id),
+        isContentVisible: canView
       },
       posts
     });
@@ -681,6 +881,9 @@ app.get('/api/users/:username/:relationship', authenticate, async (req, res, nex
     }
     const user = await User.findOne({ username: req.params.username.toLowerCase() });
     if (!user) return res.status(404).json({ message: 'User not found.' });
+    if (!canViewUserContent(req.user, user)) {
+      return res.status(403).json({ message: 'Follow this private account to view its community.' });
+    }
     const ids = req.params.relationship === 'followers' ? user.followers : user.following;
     const users = await User.find({ _id: { $in: ids } });
     return res.json({
@@ -702,19 +905,191 @@ app.post('/api/users/:id/follow', authenticate, async (req, res, next) => {
       return res.status(400).json({ message: 'You cannot follow yourself.' });
     }
     const alreadyFollowing = req.user.following.some(id => String(id) === String(user._id));
-    req.user.following = alreadyFollowing
-      ? req.user.following.filter(id => String(id) !== String(user._id))
-      : [...req.user.following, user._id];
-    user.followers = alreadyFollowing
-      ? user.followers.filter(id => String(id) !== String(req.user._id))
-      : [...user.followers, req.user._id];
-    await Promise.all([req.user.save(), user.save()]);
-    if (!alreadyFollowing) await notify(user._id, req.user._id, 'follow', user._id);
+    let requested = false;
+    if (alreadyFollowing) {
+      await Promise.all([
+        User.updateOne({ _id: req.user._id }, { $pull: { following: user._id } }),
+        User.updateOne({ _id: user._id }, { $pull: { followers: req.user._id } }),
+        FollowRequest.deleteOne({ fromUserId: req.user._id, toUserId: user._id }),
+        Notification.updateMany({
+          recipientId: user._id,
+          actorId: req.user._id,
+          type: 'follow_request',
+          readAt: { $exists: false }
+        }, { $set: { readAt: new Date() } })
+      ]);
+    } else if (user.isPrivate) {
+      const existingRequest = await FollowRequest.findOne({
+        fromUserId: req.user._id, toUserId: user._id
+      });
+      if (existingRequest?.status === 'pending') {
+        await Promise.all([
+          existingRequest.deleteOne(),
+          Notification.updateMany({
+            recipientId: user._id,
+            actorId: req.user._id,
+            type: 'follow_request',
+            readAt: { $exists: false }
+          }, { $set: { readAt: new Date() } })
+        ]);
+      } else {
+        if (existingRequest) {
+          existingRequest.status = 'pending';
+          existingRequest.updatedAt = new Date();
+          await existingRequest.save();
+        } else {
+          await FollowRequest.create({ fromUserId: req.user._id, toUserId: user._id });
+        }
+        requested = true;
+        await notify(user._id, req.user._id, 'follow_request', user._id);
+      }
+    } else {
+      await Promise.all([
+        User.updateOne({ _id: req.user._id }, { $addToSet: { following: user._id } }),
+        User.updateOne({ _id: user._id }, { $addToSet: { followers: req.user._id } }),
+        FollowRequest.deleteOne({ fromUserId: req.user._id, toUserId: user._id })
+      ]);
+      await notify(user._id, req.user._id, 'follow', user._id);
+    }
+    const [freshUser, freshTarget] = await Promise.all([
+      User.findById(req.user._id).select('following'),
+      User.findById(user._id).select('followers')
+    ]);
     return res.json({
-      following: !alreadyFollowing,
-      followersCount: user.followers.length,
-      followingCount: req.user.following.length
+      following: !alreadyFollowing && !requested && !user.isPrivate,
+      requested,
+      followersCount: freshTarget.followers.length,
+      followingCount: freshUser.following.length
     });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get('/api/follow-requests', authenticate, async (req, res, next) => {
+  try {
+    const requests = await FollowRequest.find({ toUserId: req.user._id, status: 'pending' })
+      .sort({ createdAt: -1 })
+      .populate('fromUserId', 'name username avatarUrl bio');
+    return res.json({ requests });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.patch('/api/follow-requests/:id', authenticate, async (req, res, next) => {
+  try {
+    const status = req.body.status;
+    if (!['accepted', 'declined'].includes(status)) {
+      return res.status(400).json({ message: 'Choose accept or decline for this request.' });
+    }
+    const followRequest = await FollowRequest.findOne({
+      _id: req.params.id, toUserId: req.user._id, status: 'pending'
+    });
+    if (!followRequest) return res.status(404).json({ message: 'This follow request is no longer available.' });
+    followRequest.status = status;
+    await Promise.all([
+      followRequest.save(),
+      Notification.updateMany({
+        recipientId: req.user._id,
+        actorId: followRequest.fromUserId,
+        type: 'follow_request',
+        readAt: { $exists: false }
+      }, { $set: { readAt: new Date() } })
+    ]);
+    if (status === 'accepted') {
+      await Promise.all([
+        User.updateOne({ _id: req.user._id }, { $addToSet: { followers: followRequest.fromUserId } }),
+        User.updateOne({ _id: followRequest.fromUserId }, { $addToSet: { following: req.user._id } })
+      ]);
+      await notify(followRequest.fromUserId, req.user._id, 'follow_accepted', req.user._id);
+    }
+    const [currentUser, requester] = await Promise.all([
+      User.findById(req.user._id).select('followers'),
+      User.findById(followRequest.fromUserId).select('following')
+    ]);
+    return res.json({
+      status,
+      followersCount: currentUser.followers.length,
+      followingCount: requester.following.length
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get('/api/stories', authenticate, async (req, res, next) => {
+  try {
+    const stories = await Story.find({
+      authorId: { $in: [req.user._id, ...req.user.following] },
+      expiresAt: { $gt: new Date() }
+    }).sort({ createdAt: 1 }).populate('authorId', 'name username avatarUrl isPrivate').lean();
+    return res.json({
+      stories: stories.map(({ viewers = [], ...story }) => ({
+        ...story,
+        viewerCount: viewers.length,
+        viewedByMe: viewers.some(id => String(id) === String(req.user._id))
+      }))
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post('/api/stories', authenticate, (req, res, next) => {
+  uploadMedia(req, res, async uploadError => {
+    if (uploadError) return next(uploadError);
+    try {
+      const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+      if (text.length > 300) {
+        removeUploadedFiles(req.file ? [req.file] : []);
+        return res.status(400).json({ message: 'Status text is limited to 300 characters.' });
+      }
+      if (!text && !req.file) {
+        return res.status(400).json({ message: 'Add a status message or choose a photo/video.' });
+      }
+      if (req.file && imageTypes.has(req.file.mimetype) && req.file.size > 12 * 1024 * 1024) {
+        removeUploadedFiles([req.file]);
+        return res.status(413).json({ message: 'Photos must be 12 MB or smaller.' });
+      }
+      const story = await Story.create({
+        authorId: req.user._id,
+        text,
+        mediaUrl: req.file ? `/uploads/${req.file.filename}` : '',
+        mediaType: req.file ? (imageTypes.has(req.file.mimetype) ? 'image' : 'video') : '',
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+      });
+      await story.populate('authorId', 'name username avatarUrl');
+      return res.status(201).json({ story });
+    } catch (error) {
+      removeUploadedFiles(req.file ? [req.file] : []);
+      return next(error);
+    }
+  });
+});
+
+app.post('/api/stories/:id/view', authenticate, async (req, res, next) => {
+  try {
+    const story = await Story.findOne({ _id: req.params.id, expiresAt: { $gt: new Date() } });
+    if (!story) return res.status(404).json({ message: 'This status has expired or is unavailable.' });
+    if (String(story.authorId) !== String(req.user._id) &&
+      !req.user.following.some(id => String(id) === String(story.authorId))) {
+      return res.status(403).json({ message: 'Follow this member to view their status.' });
+    }
+    if (String(story.authorId) !== String(req.user._id)) {
+      await Story.updateOne({ _id: story._id }, { $addToSet: { viewers: req.user._id } });
+    }
+    return res.json({ success: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.delete('/api/stories/:id', authenticate, async (req, res, next) => {
+  try {
+    const result = await Story.deleteOne({ _id: req.params.id, authorId: req.user._id });
+    if (!result.deletedCount) return res.status(404).json({ message: 'Status not found.' });
+    return res.status(204).end();
   } catch (error) {
     return next(error);
   }
@@ -726,15 +1101,36 @@ app.get('/api/conversations', authenticate, async (req, res, next) => {
       .sort({ lastMessageAt: -1 })
       .populate('participants', 'name username avatarUrl')
       .lean();
-    const results = await Promise.all(conversations.map(async conversation => ({
+    const unreadGroups = await Message.aggregate([
+      {
+        $match: {
+          conversationId: { $in: conversations.map(item => item._id) },
+          senderId: { $ne: req.user._id },
+          readBy: { $ne: req.user._id }
+        }
+      },
+      { $group: { _id: '$conversationId', unreadCount: { $sum: 1 } } }
+    ]);
+    const unreadCounts = new Map(unreadGroups.map(item => [String(item._id), item.unreadCount]));
+    const results = conversations.map(conversation => ({
       ...conversation,
-      unreadCount: await Message.countDocuments({
-        conversationId: conversation._id,
-        senderId: { $ne: req.user._id },
-        readBy: { $ne: req.user._id }
-      })
-    })));
+      unreadCount: unreadCounts.get(String(conversation._id)) || 0
+    }));
     return res.json({ conversations: results });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get('/api/conversations/unread-count', authenticate, async (req, res, next) => {
+  try {
+    const conversationIds = await Conversation.find({ participants: req.user._id }).distinct('_id');
+    const unreadCount = await Message.countDocuments({
+      conversationId: { $in: conversationIds },
+      senderId: { $ne: req.user._id },
+      readBy: { $ne: req.user._id }
+    });
+    return res.json({ unreadCount });
   } catch (error) {
     return next(error);
   }
@@ -773,20 +1169,35 @@ app.post('/api/conversations', authenticate, async (req, res, next) => {
 
 app.get('/api/conversations/:id/messages', authenticate, async (req, res, next) => {
   try {
+    await Conversation.updateOne({
+      _id: req.params.id, participants: req.user._id
+    }, { $pull: { typingUsers: { expiresAt: { $lte: new Date() } } } });
     const conversation = await Conversation.findOne({
       _id: req.params.id,
       participants: req.user._id
-    }).populate('participants', 'name username avatarUrl');
+    }).populate('participants', 'name username avatarUrl')
+      .populate('typingUsers.userId', 'name username');
     if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
     await Message.updateMany({
       conversationId: conversation._id,
       senderId: { $ne: req.user._id },
       readBy: { $ne: req.user._id }
     }, { $addToSet: { readBy: req.user._id } });
+    await Notification.updateMany({
+      recipientId: req.user._id,
+      type: 'message',
+      entityId: conversation._id,
+      readAt: { $exists: false }
+    }, { $set: { readAt: new Date() } });
     const messages = await Message.find({ conversationId: conversation._id })
       .sort({ createdAt: -1 })
       .limit(100)
       .populate('senderId', 'name username avatarUrl')
+      .populate({
+        path: 'replyTo',
+        select: 'text mediaUrl mediaType senderId createdAt',
+        populate: { path: 'senderId', select: 'name username avatarUrl' }
+      })
       .lean();
     return res.json({ conversation, messages: messages.reverse() });
   } catch (error) {
@@ -794,33 +1205,106 @@ app.get('/api/conversations/:id/messages', authenticate, async (req, res, next) 
   }
 });
 
-app.post('/api/conversations/:id/messages', authenticate, async (req, res, next) => {
+app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
+  uploadMessageMedia(req, res, async uploadError => {
+    if (uploadError) return next(uploadError);
+    let messageSaved = false;
+    try {
+      const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+      if (!text && !req.file) {
+        return res.status(400).json({ message: 'Write a message or attach a photo/video.' });
+      }
+      if (text.length > 2000) {
+        removeUploadedFiles(req.file ? [req.file] : []);
+        return res.status(400).json({ message: 'Messages are limited to 2,000 characters.' });
+      }
+      if (req.file && imageTypes.has(req.file.mimetype) && req.file.size > 12 * 1024 * 1024) {
+        removeUploadedFiles([req.file]);
+        return res.status(413).json({ message: 'Photos must be 12 MB or smaller.' });
+      }
+      const conversation = await Conversation.findOne({
+        _id: req.params.id,
+        participants: req.user._id
+      });
+      if (!conversation) {
+        removeUploadedFiles(req.file ? [req.file] : []);
+        return res.status(404).json({ message: 'Conversation not found.' });
+      }
+      const otherId = conversation.participants.find(id => String(id) !== String(req.user._id));
+      const otherUser = await User.findById(otherId).select('blocked');
+      if (!otherUser || req.user.blocked.some(id => String(id) === String(otherId)) ||
+        otherUser.blocked.some(id => String(id) === String(req.user._id))) {
+        removeUploadedFiles(req.file ? [req.file] : []);
+        return res.status(403).json({ message: 'Messages are unavailable for this member.' });
+      }
+      let replyTo = null;
+      if (req.body.replyToId) {
+        if (!mongoose.isValidObjectId(req.body.replyToId)) {
+          removeUploadedFiles(req.file ? [req.file] : []);
+          return res.status(400).json({ message: 'Choose a valid message to reply to.' });
+        }
+        replyTo = await Message.findOne({
+          _id: req.body.replyToId,
+          conversationId: conversation._id
+        });
+        if (!replyTo) {
+          removeUploadedFiles(req.file ? [req.file] : []);
+          return res.status(400).json({ message: 'The message you are replying to is unavailable.' });
+        }
+      }
+      const mediaUrl = req.file ? `/uploads/${req.file.filename}` : '';
+      const mediaType = req.file ? (imageTypes.has(req.file.mimetype) ? 'image' : 'video') : '';
+      const message = await Message.create({
+        conversationId: conversation._id,
+        senderId: req.user._id,
+        text,
+        mediaUrl,
+        mediaType,
+        replyTo: replyTo?._id || null,
+        readBy: [req.user._id]
+      });
+      messageSaved = true;
+      conversation.lastMessageText = text || (mediaType === 'video' ? 'Video' : 'Photo');
+      conversation.lastMessageAt = message.createdAt;
+      conversation.typingUsers = conversation.typingUsers.filter(item => String(item.userId) !== String(req.user._id));
+      await conversation.save();
+      await notify(otherId, req.user._id, 'message', conversation._id);
+      await message.populate([
+        { path: 'senderId', select: 'name username avatarUrl' },
+        {
+          path: 'replyTo',
+          select: 'text mediaUrl mediaType senderId createdAt',
+          populate: { path: 'senderId', select: 'name username avatarUrl' }
+        }
+      ]);
+      return res.status(201).json({ message });
+    } catch (error) {
+      if (!messageSaved) removeUploadedFiles(req.file ? [req.file] : []);
+      return next(error);
+    }
+  });
+});
+
+app.put('/api/conversations/:id/typing', authenticate, async (req, res, next) => {
   try {
-    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
-    if (!text) return res.status(400).json({ message: 'Write a message before sending.' });
-    if (text.length > 2000) return res.status(400).json({ message: 'Messages are limited to 2,000 characters.' });
+    if (typeof req.body.typing !== 'boolean') {
+      return res.status(400).json({ message: 'Typing state must be true or false.' });
+    }
     const conversation = await Conversation.findOne({
       _id: req.params.id,
       participants: req.user._id
     });
     if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
-    const otherId = conversation.participants.find(id => String(id) !== String(req.user._id));
-    const otherUser = await User.findById(otherId).select('blocked');
-    if (!otherUser || req.user.blocked.some(id => String(id) === String(otherId)) ||
-      otherUser.blocked.some(id => String(id) === String(req.user._id))) {
-      return res.status(403).json({ message: 'Messages are unavailable for this member.' });
+    conversation.typingUsers = conversation.typingUsers.filter(item =>
+      String(item.userId) !== String(req.user._id) && item.expiresAt > new Date());
+    if (req.body.typing) {
+      conversation.typingUsers.push({
+        userId: req.user._id,
+        expiresAt: new Date(Date.now() + 5000)
+      });
     }
-    const message = await Message.create({
-      conversationId: conversation._id,
-      senderId: req.user._id,
-      text,
-      readBy: [req.user._id]
-    });
-    conversation.lastMessageText = text;
-    conversation.lastMessageAt = message.createdAt;
     await conversation.save();
-    await message.populate('senderId', 'name username avatarUrl');
-    return res.status(201).json({ message });
+    return res.json({ success: true });
   } catch (error) {
     return next(error);
   }
@@ -828,7 +1312,12 @@ app.post('/api/conversations/:id/messages', authenticate, async (req, res, next)
 
 app.get('/api/communities', authenticate, async (req, res, next) => {
   try {
-    const communities = await Community.find().sort({ createdAt: -1 }).lean();
+    const term = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const query = term ? { $text: { $search: term } } : {};
+    const communityQuery = Community.find(query);
+    if (term) communityQuery.sort({ score: { $meta: 'textScore' }, createdAt: -1 });
+    else communityQuery.sort({ createdAt: -1 });
+    const communities = await communityQuery.lean();
     return res.json({
       communities: communities.map(community => ({
         ...community,
@@ -871,8 +1360,15 @@ app.get('/api/communities/:id', authenticate, async (req, res, next) => {
     const community = await Community.findById(req.params.id).lean();
     if (!community) return res.status(404).json({ message: 'Community not found.' });
     const isMember = community.members.some(member => String(member.userId) === String(req.user._id));
+    const visibleAuthors = await User.find({
+      $or: [
+        { isPrivate: false },
+        { _id: req.user._id },
+        { _id: { $in: req.user.following } }
+      ]
+    }).distinct('_id');
     const posts = isMember
-      ? await Post.find({ communityId: community._id }).sort({ createdAt: -1 })
+      ? await Post.find({ communityId: community._id, authorId: { $in: visibleAuthors } }).sort({ createdAt: -1 })
         .populate('authorId', 'name username avatarUrl').populate('communityId', 'slug name')
       : [];
     return res.json({
@@ -912,6 +1408,30 @@ app.get('/api/notifications', authenticate, async (req, res, next) => {
       .limit(50)
       .populate('actorId', 'name username avatarUrl');
     return res.json({ notifications });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get('/api/notifications/unread-count', authenticate, async (req, res, next) => {
+  try {
+    const unreadCount = await Notification.countDocuments({
+      recipientId: req.user._id,
+      readAt: { $exists: false }
+    });
+    return res.json({ unreadCount });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post('/api/notifications/:id/read', authenticate, async (req, res, next) => {
+  try {
+    await Notification.updateOne(
+      { _id: req.params.id, recipientId: req.user._id, readAt: { $exists: false } },
+      { $set: { readAt: new Date() } }
+    );
+    return res.json({ success: true });
   } catch (error) {
     return next(error);
   }
@@ -1009,6 +1529,9 @@ app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
     return res.status(413).json({ message: 'This file is too large to upload.' });
   }
+  if (error instanceof multer.MulterError && error.code === 'LIMIT_UNEXPECTED_FILE') {
+    return res.status(400).json({ message: 'Posts can contain up to 10 photos or videos.' });
+  }
   const status = error.name === 'ValidationError' ? 400 : error.name === 'CastError' ? 400 : 500;
   const message = error.code === 11000
     ? 'That value is already in use.'
@@ -1022,6 +1545,15 @@ async function connectToDatabase() {
     uri.searchParams.set('authSource', 'admin');
   }
   await mongoose.connect(uri.toString());
+  await User.updateMany(
+    { $or: [{ nameLower: { $exists: false } }, { nameLower: '' }, { isPrivate: { $exists: false } }] },
+    [{
+      $set: {
+        nameLower: { $toLower: { $ifNull: ['$name', ''] } },
+        isPrivate: { $ifNull: ['$isPrivate', false] }
+      }
+    }]
+  );
 }
 
 connectToDatabase()

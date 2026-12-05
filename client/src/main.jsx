@@ -1,10 +1,11 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  ArrowLeft, ArrowUpRight, Bell, Bookmark, Camera, Check, ChevronDown,
-  Compass, Flag, Heart, House, Image as ImageIcon, LoaderCircle, LogOut,
-  MessageCircle, MessageSquare, MoreHorizontal, Pencil, Plus, Search, Send, Settings,
-  Shield, Trash2, UserCheck, UserPlus, UsersRound, Video, X
+  ArrowLeft, ArrowUpRight, Bell, Bookmark, Camera, Check, CheckCheck, ChevronDown,
+  ChevronLeft, ChevronRight, CirclePlus, Clock3, Compass, Eye, Flag, Heart, House,
+  Image as ImageIcon, LoaderCircle, LockKeyhole, LogOut, MessageCircle, MessageSquare,
+  MoreHorizontal, Pencil, Plus, Reply, Search, Send, Settings, Shield, Trash2,
+  UserCheck, UserPlus, UsersRound, Video, X
 } from 'lucide-react';
 import { GoogleLogin, GoogleOAuthProvider } from '@react-oauth/google';
 import {
@@ -60,6 +61,11 @@ function mediaUrl(url) {
   return url?.startsWith('/') ? `${API_ORIGIN}${url}` : url;
 }
 
+function postMediaItems(post) {
+  if (Array.isArray(post?.media) && post.media.length) return post.media;
+  return post?.mediaUrl ? [{ url: post.mediaUrl, mediaType: post.mediaType }] : [];
+}
+
 function Avatar({ user, size = 'normal', className = '' }) {
   const name = user?.name || user?.username || 'Common Ground member';
   return <span className={`avatar avatar-${size} ${className}`}>
@@ -83,13 +89,41 @@ function Brand({ className = '' }) {
 }
 
 function Shell({ children }) {
-  const { user, logout } = useAuth();
+  const { token, user, logout } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [search, setSearch] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [unreadMessages, setUnreadMessages] = useState(0);
+  const [badgeError, setBadgeError] = useState('');
 
   useEffect(() => setMenuOpen(false), [location.pathname]);
+
+  useEffect(() => {
+    let active = true;
+    async function refreshBadges() {
+      try {
+        const [notificationResult, messageResult] = await Promise.all([
+          request('/notifications/unread-count', {}, token),
+          request('/conversations/unread-count', {}, token)
+        ]);
+        if (active) {
+          setUnreadNotifications(notificationResult.unreadCount);
+          setUnreadMessages(messageResult.unreadCount);
+          setBadgeError('');
+        }
+      } catch (loadError) {
+        if (active) setBadgeError(loadError.message);
+      }
+    }
+    refreshBadges();
+    const timer = window.setInterval(refreshBadges, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [token, location.pathname]);
 
   function submitSearch(event) {
     event.preventDefault();
@@ -100,14 +134,15 @@ function Shell({ children }) {
     { to: '/', label: 'Home', icon: House },
     { to: '/discover', label: 'Explore', icon: Compass },
     { to: '/communities', label: 'Communities', icon: UsersRound },
-    { to: '/messages', label: 'Messages', icon: MessageSquare },
+    { to: '/messages', label: 'Messages', icon: MessageSquare, count: unreadMessages },
     { to: '/saved', label: 'Saved', icon: Bookmark },
-    { to: '/notifications', label: 'Notifications', icon: Bell }
+    { to: '/notifications', label: 'Notifications', icon: Bell, count: unreadNotifications }
   ];
 
   return <div className="app-shell">
     <header className="topbar">
       <Brand />
+      {badgeError && <span className="sr-only" role="status">Unread indicators could not be refreshed: {badgeError}</span>}
       <form className="top-search" onSubmit={submitSearch}>
         <Search size={17} aria-hidden="true" />
         <input
@@ -120,14 +155,19 @@ function Shell({ children }) {
       </form>
       <div className="top-actions">
         <IconButton label="Create a post" onClick={() => navigate('/?compose=1')}><Plus size={20} /></IconButton>
-        <IconButton label="Messages" onClick={() => navigate('/messages')}><MessageSquare size={20} /></IconButton>
-        <IconButton label="Notifications" onClick={() => navigate('/notifications')}><Bell size={20} /></IconButton>
+        <IconButton label={`Messages${unreadMessages ? `, ${unreadMessages} unread` : ''}`} className="badge-button" onClick={() => navigate('/messages')}>
+          <MessageSquare size={20} />{unreadMessages > 0 && <span className="nav-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>}
+        </IconButton>
+        <IconButton label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} className="badge-button" onClick={() => navigate('/notifications')}>
+          <Bell size={20} />{unreadNotifications > 0 && <span className="nav-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
+        </IconButton>
         <button className="profile-menu-trigger" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen}>
           <Avatar user={user} size="small" /><ChevronDown size={15} />
         </button>
         {menuOpen && <div className="profile-menu">
           <Link to={`/u/${user.username}`}><Avatar user={user} size="small" /><span><b>{user.name}</b><small>@{user.username}</small></span></Link>
           <Link to="/settings/profile"><Settings size={17} /> Profile settings</Link>
+          <Link to="/follow-requests"><UserPlus size={17} /> Follow requests</Link>
           {user.role === 'moderator' && <Link to="/moderation"><Shield size={17} /> Moderation</Link>}
           <button onClick={logout}><LogOut size={17} /> Log out</button>
         </div>}
@@ -138,10 +178,11 @@ function Shell({ children }) {
       <aside className="sidebar">
         <div className="sidebar-label">Menu</div>
         <nav className="side-nav" aria-label="Main navigation">
-          {links.map(({ to, label, icon: Icon }) => {
+          {links.map(({ to, label, icon: Icon, count = 0 }) => {
             const active = to === '/' ? location.pathname === '/' : location.pathname.startsWith(to);
             return <Link key={to} to={to} className={active ? 'active' : ''}>
               <Icon size={20} strokeWidth={active ? 2.4 : 1.8} /><span>{label}</span>
+              {count > 0 && <span className="side-nav-badge">{count > 99 ? '99+' : count}</span>}
             </Link>;
           })}
           {user.role === 'moderator' && <Link to="/moderation" className={location.pathname === '/moderation' ? 'active' : ''}>
@@ -165,9 +206,9 @@ function Shell({ children }) {
       </aside>
     </div>
     <nav className="mobile-nav" aria-label="Mobile navigation">
-      {links.filter(link => link.to !== '/saved').map(({ to, label, icon: Icon }) =>
+      {links.filter(link => link.to !== '/saved').map(({ to, label, icon: Icon, count = 0 }) =>
         <Link key={to} to={to} aria-label={label} className={location.pathname === to ? 'active' : ''}>
-          <Icon size={22} />
+          <span className="nav-icon-wrap"><Icon size={22} />{count > 0 && <span className="nav-badge">{count > 99 ? '99+' : count}</span>}</span>
         </Link>)}
       <Link to={`/u/${user.username}`} aria-label="Your profile" className={location.pathname.startsWith('/u/') ? 'active' : ''}>
         <Avatar user={user} size="tiny" />
@@ -204,8 +245,13 @@ function SuggestedPeople() {
 function FollowButton({ person, compact = false, onChange }) {
   const { token, user, setUser } = useAuth();
   const [following, setFollowing] = useState(Boolean(person.isFollowing));
+  const [requested, setRequested] = useState(Boolean(person.followRequested));
   const [busy, setBusy] = useState(false);
   const toast = useToast();
+  useEffect(() => {
+    setFollowing(Boolean(person.isFollowing));
+    setRequested(Boolean(person.followRequested));
+  }, [person._id, person.isFollowing, person.followRequested]);
   if (person._id === user.id) return null;
 
   async function toggleFollow() {
@@ -213,12 +259,11 @@ function FollowButton({ person, compact = false, onChange }) {
     try {
       const result = await request(`/users/${person._id}/follow`, { method: 'POST' }, token);
       setFollowing(result.following);
+      setRequested(result.requested);
       if (onChange) onChange(result);
-      if (following) {
-        setUser({ ...user, followingCount: result.followingCount });
-      } else {
-        setUser({ ...user, followingCount: result.followingCount });
-      }
+      setUser({ ...user, followingCount: result.followingCount });
+      toast(result.requested ? 'Follow request sent.' : following ? 'You unfollowed this member.' :
+        person.isPrivate && !result.following ? 'Follow request canceled.' : 'You are now following this member.', 'success');
     } catch (error) {
       toast(error.message, 'error');
     } finally {
@@ -226,9 +271,10 @@ function FollowButton({ person, compact = false, onChange }) {
     }
   }
 
-  return <button className={`follow-button ${following ? 'following' : ''} ${compact ? 'compact' : ''}`}
+  return <button className={`follow-button ${following || requested ? 'following' : ''} ${compact ? 'compact' : ''}`}
     onClick={toggleFollow} disabled={busy}>
-    {busy ? <LoaderCircle size={15} className="spin" /> : following ? <><UserCheck size={15} /> Following</> : <><UserPlus size={15} /> Follow</>}
+    {busy ? <LoaderCircle size={15} className="spin" /> : following ? <><UserCheck size={15} /> Following</> :
+      requested ? <><Clock3 size={15} /> Requested</> : <><UserPlus size={15} /> {person.isPrivate ? 'Request' : 'Follow'}</>}
   </button>;
 }
 
@@ -308,6 +354,7 @@ function FeedPage() {
       <div><h1>Your feed</h1></div>
       <button className="primary-button compose-top" onClick={() => setComposerOpen(true)}><Plus size={18} /> Create</button>
     </div>
+    <StoryTray />
     <section className="composer-prompt">
       <Avatar user={user} />
       <button className="composer-open" onClick={() => setComposerOpen(true)}>Share a thought, photo or video...</button>
@@ -343,16 +390,83 @@ function FeedSkeleton() {
   </div>;
 }
 
-function PostComposer({ onClose, onCreated, communityId = null }) {
+function StoryTray() {
   const { token, user } = useAuth();
-  const toast = useToast();
-  const [caption, setCaption] = useState('');
-  const [intent, setIntent] = useState('');
+  const [stories, setStories] = useState([]);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [viewing, setViewing] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    async function loadStories() {
+      try {
+        const result = await request('/stories', {}, token);
+        if (active) {
+          setStories(result.stories);
+          setError('');
+        }
+      } catch (loadError) {
+        if (active) setError(loadError.message);
+      }
+    }
+    loadStories();
+    const timer = window.setInterval(loadStories, 60000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [token]);
+
+  const groups = useMemo(() => {
+    const grouped = new Map();
+    stories.forEach(story => {
+      const authorId = story.authorId?._id;
+      if (!authorId) return;
+      if (!grouped.has(authorId)) grouped.set(authorId, { author: story.authorId, stories: [] });
+      grouped.get(authorId).stories.push(story);
+    });
+    return [...grouped.values()].sort((first, second) =>
+      String(first.author._id) === user.id ? -1 : String(second.author._id) === user.id ? 1 : 0);
+  }, [stories, user.id]);
+
+  const ownGroup = groups.find(group => String(group.author._id) === user.id);
+  const markSeen = useCallback(id => setStories(current => current.map(story =>
+    story._id === id ? { ...story, viewedByMe: true } : story)), []);
+
+  function removeStory(id) {
+    setStories(current => current.filter(story => story._id !== id));
+  }
+
+  return <section className="story-tray" aria-label="Statuses">
+    <button className={`story-entry add-story ${ownGroup?.stories.some(story => !story.viewedByMe) ? 'has-unseen' : ''}`}
+      onClick={() => ownGroup ? setViewing(ownGroup) : setComposerOpen(true)}>
+      <span className="story-avatar-wrap"><Avatar user={user} size="large" /><span className="story-add-icon"><Plus size={14} /></span></span>
+      <small>{ownGroup ? 'Your status' : 'Add status'}</small>
+    </button>
+    {ownGroup && <button className="story-add-more" onClick={() => setComposerOpen(true)} aria-label="Add another status"><CirclePlus size={19} /></button>}
+    {groups.filter(group => group.author._id !== user.id).map(group => <button key={group.author._id}
+      className={`story-entry ${group.stories.some(story => !story.viewedByMe) ? 'has-unseen' : ''}`}
+      onClick={() => setViewing(group)}>
+      <span className="story-avatar-wrap"><Avatar user={group.author} size="large" /></span>
+      <small>{group.author.name?.split(' ')[0] || 'Member'}</small>
+    </button>)}
+    {error && <span className="story-load-error" role="status">{error}</span>}
+    {composerOpen && <StoryComposer token={token} onClose={() => setComposerOpen(false)} onCreated={story => {
+      setStories(current => [...current.filter(item => item.authorId?._id !== user.id), story]);
+      setComposerOpen(false);
+    }} />}
+    {viewing && <StoryViewer key={viewing.author._id} group={viewing} token={token} user={user} onClose={() => setViewing(null)}
+      onDeleted={removeStory} onSeen={markSeen} />}
+  </section>;
+}
+
+function StoryComposer({ token, onClose, onCreated }) {
+  const [text, setText] = useState('');
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const video = file?.type.startsWith('video/');
 
   useEffect(() => {
     if (!file) {
@@ -364,21 +478,16 @@ function PostComposer({ onClose, onCreated, communityId = null }) {
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
-  function chooseFile(event) {
+  function selectFile(event) {
     const selected = event.target.files?.[0];
+    event.target.value = '';
     if (!selected) return;
-    const isImage = selected.type.startsWith('image/');
-    const isVideo = selected.type.startsWith('video/');
-    if (!isImage && !isVideo) {
-      setError('Choose an image or a supported video file.');
-      return;
-    }
-    if (isImage && selected.size > 12 * 1024 * 1024) {
-      setError('Photos must be 12 MB or smaller.');
-      return;
-    }
-    if (isVideo && selected.size > 50 * 1024 * 1024) {
-      setError('Videos must be 50 MB or smaller.');
+    const image = selected.type.startsWith('image/');
+    const video = selected.type.startsWith('video/');
+    if ((!image && !video) || (image && selected.size > 12 * 1024 * 1024) ||
+      (video && selected.size > 50 * 1024 * 1024)) {
+      setError(image ? 'Photos must be 12 MB or smaller.' :
+        video ? 'Videos must be 50 MB or smaller.' : 'Choose a supported image or video.');
       return;
     }
     setError('');
@@ -387,30 +496,176 @@ function PostComposer({ onClose, onCreated, communityId = null }) {
 
   async function submit(event) {
     event.preventDefault();
-    if (!caption.trim() && !file) {
+    if (!text.trim() && !file) {
+      setError('Write a status or add a photo/video.');
+      return;
+    }
+    const body = new FormData();
+    body.append('text', text.trim());
+    if (file) body.append('media', file);
+    setBusy(true);
+    setError('');
+    try {
+      const result = await request('/stories', { method: 'POST', body }, token);
+      onCreated(result.story);
+    } catch (submitError) {
+      setError(submitError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}>
+    <section className="modal-card story-composer" role="dialog" aria-modal="true" aria-labelledby="story-title">
+      <div className="modal-header"><h2 id="story-title">Share a status</h2><IconButton label="Close" onClick={onClose}><X size={20} /></IconButton></div>
+      <form onSubmit={submit}>
+        <textarea className="caption-input story-caption-input" value={text} onChange={event => setText(event.target.value)}
+          placeholder="A little moment from your day…" maxLength={300} autoFocus />
+        {previewUrl && <div className="story-upload-preview">
+          {file.type.startsWith('video/') ? <video src={previewUrl} controls /> : <img src={previewUrl} alt="Status preview" />}
+          <IconButton label="Remove selected media" className="remove-preview" type="button" onClick={() => setFile(null)}><X size={18} /></IconButton>
+        </div>}
+        <div className="composer-tools">
+          <label className="media-picker-button"><ImageIcon size={18} /><span>Photo/video</span>
+            <input type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime" onChange={selectFile} />
+          </label>
+          <span className="character-count">{text.length}/300</span>
+        </div>
+        {error && <p className="form-error">{error}</p>}
+        <button className="primary-button composer-submit" disabled={busy || (!text.trim() && !file)}>
+          {busy ? <><LoaderCircle size={17} className="spin" /> Sharing…</> : <><Send size={17} /> Share for 24 hours</>}
+        </button>
+      </form>
+    </section>
+  </div>;
+}
+
+function StoryViewer({ group, token, user, onClose, onDeleted, onSeen }) {
+  const [index, setIndex] = useState(() => Math.max(0, group.stories.findIndex(story => !story.viewedByMe)));
+  const [error, setError] = useState('');
+  const story = group.stories[index];
+  const ownStory = String(group.author._id) === user.id;
+
+  useEffect(() => {
+    if (!story || ownStory) return;
+    request(`/stories/${story._id}/view`, { method: 'POST' }, token)
+      .then(() => onSeen(story._id))
+      .catch(viewError => setError(viewError.message));
+  }, [story?._id, ownStory, onSeen, token]);
+
+  if (!story) return null;
+
+  function move(direction) {
+    const nextIndex = index + direction;
+    if (nextIndex < 0) return;
+    if (nextIndex >= group.stories.length) {
+      onClose();
+      return;
+    }
+    setIndex(nextIndex);
+    setError('');
+  }
+
+  async function deleteCurrent() {
+    try {
+      await request(`/stories/${story._id}`, { method: 'DELETE' }, token);
+      onDeleted(story._id);
+      if (group.stories.length === 1) onClose();
+      else move(1);
+    } catch (deleteError) {
+      setError(deleteError.message);
+    }
+  }
+
+  return <div className="modal-backdrop story-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}>
+    <section className="story-viewer" role="dialog" aria-modal="true" aria-label={`${group.author.name}'s status`}>
+      <div className="story-progress">{group.stories.map((item, itemIndex) =>
+        <span key={item._id} className={itemIndex <= index ? 'complete' : ''} />)}</div>
+      <header className="story-viewer-header">
+        <Avatar user={group.author} size="small" /><span><b>{group.author.name}</b><small>{timeAgo(story.createdAt)}</small></span>
+        {ownStory && <small className="story-view-count"><Eye size={14} /> {story.viewerCount || 0}</small>}
+        {ownStory && <IconButton label="Delete status" onClick={deleteCurrent}><Trash2 size={17} /></IconButton>}
+        <IconButton label="Close status" onClick={onClose}><X size={19} /></IconButton>
+      </header>
+      <div className={`story-viewer-content ${story.mediaType === 'video' ? 'is-video' : ''}`}>
+        {story.mediaUrl && (story.mediaType === 'video'
+          ? <video src={mediaUrl(story.mediaUrl)} controls autoPlay />
+          : <img src={mediaUrl(story.mediaUrl)} alt={`${group.author.name}'s status`} />)}
+        {story.text && <p>{story.text}</p>}
+      </div>
+      <button className="story-nav story-nav-prev" onClick={() => move(-1)} aria-label="Previous status"><ChevronLeft size={24} /></button>
+      <button className="story-nav story-nav-next" onClick={() => move(1)} aria-label="Next status"><ChevronRight size={24} /></button>
+      {error && <p className="form-error story-viewer-error">{error}</p>}
+    </section>
+  </div>;
+}
+
+function PostComposer({ onClose, onCreated, communityId = null, initialPost = null }) {
+  const { token, user } = useAuth();
+  const toast = useToast();
+  const [caption, setCaption] = useState(initialPost?.text || '');
+  const [intent, setIntent] = useState(initialPost?.intent || '');
+  const [existingMedia, setExistingMedia] = useState(() => postMediaItems(initialPost));
+  const [files, setFiles] = useState([]);
+  const [previewUrls, setPreviewUrls] = useState([]);
+  const [mediaAspect, setMediaAspect] = useState(initialPost?.mediaAspect || 'original');
+  const [mediaFilter, setMediaFilter] = useState(initialPost?.mediaFilter || 'none');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const urls = files.map(file => URL.createObjectURL(file));
+    setPreviewUrls(urls);
+    return () => urls.forEach(url => URL.revokeObjectURL(url));
+  }, [files]);
+
+  function chooseFiles(event) {
+    const selected = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (!selected.length) return;
+    if (existingMedia.length + files.length + selected.length > 10) {
+      setError('A post can contain up to 10 photos or videos.');
+      return;
+    }
+    const invalidFile = selected.find(file => {
+      const isImage = file.type.startsWith('image/');
+      const isVideo = file.type.startsWith('video/');
+      return (!isImage && !isVideo) ||
+        (isImage && file.size > 12 * 1024 * 1024) ||
+        (isVideo && file.size > 50 * 1024 * 1024);
+    });
+    if (invalidFile) {
+      setError(invalidFile.type.startsWith('image/') ? 'Photos must be 12 MB or smaller.' :
+        invalidFile.type.startsWith('video/') ? 'Videos must be 50 MB or smaller.' :
+          'Choose supported image or video files.');
+      return;
+    }
+    setError('');
+    setFiles(current => [...current, ...selected]);
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    if (!caption.trim() && !existingMedia.length && !files.length) {
       setError('Add a caption or choose a photo/video to share.');
       return;
     }
     setBusy(true);
     setError('');
     try {
-      let media = null;
-      if (file) {
-        const formData = new FormData();
-        formData.append('media', file);
-        media = await request('/uploads', { method: 'POST', body: formData }, token);
-      }
-      const result = await request('/posts', {
-        method: 'POST',
-        body: {
-          text: caption.trim(),
-          intent,
-          mediaUrl: media?.url || '',
-          mediaType: media?.mediaType || '',
-          communityId
-        }
+      const body = new FormData();
+      body.append('text', caption.trim());
+      body.append('intent', intent);
+      body.append('mediaAspect', mediaAspect);
+      body.append('mediaFilter', mediaFilter);
+      if (communityId) body.append('communityId', communityId);
+      if (initialPost) body.append('mediaKeep', JSON.stringify(existingMedia));
+      files.forEach(file => body.append('media', file));
+      const result = await request(initialPost ? `/posts/${initialPost._id}` : '/posts', {
+        method: initialPost ? 'PUT' : 'POST',
+        body
       }, token);
-      toast('Your post is live.', 'success');
+      toast(initialPost ? 'Your post has been updated.' : 'Your post is live.', 'success');
       onCreated(result.post);
     } catch (submitError) {
       setError(submitError.message);
@@ -421,7 +676,7 @@ function PostComposer({ onClose, onCreated, communityId = null }) {
 
   return <div className="modal-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}>
     <section className="modal-card composer-modal" role="dialog" aria-modal="true" aria-labelledby="composer-title">
-      <div className="modal-header"><h2 id="composer-title">Create a post</h2><IconButton label="Close" onClick={onClose}><X size={20} /></IconButton></div>
+      <div className="modal-header"><h2 id="composer-title">{initialPost ? 'Edit your post' : 'Create a post'}</h2><IconButton label="Close" onClick={onClose}><X size={20} /></IconButton></div>
       <form onSubmit={submit}>
         <div className="composer-author"><Avatar user={user} /><div><b>{user.name}</b><span>{communityId ? 'Posting to this community' : 'Sharing with everyone'}</span></div></div>
         <textarea className="caption-input" value={caption} onChange={event => setCaption(event.target.value)}
@@ -435,25 +690,50 @@ function PostComposer({ onClose, onCreated, communityId = null }) {
             {option.label}
           </button>)}
         </div>
-        {previewUrl && <div className="upload-preview">
-          {video ? <video src={previewUrl} controls /> : <img src={previewUrl} alt="Selected post preview" />}
-          <IconButton label="Remove selected media" className="remove-preview" onClick={() => setFile(null)} type="button"><X size={18} /></IconButton>
+        {(existingMedia.length > 0 || files.length > 0) && <div className="upload-preview-grid">
+          {existingMedia.map((item, index) => <div className={`upload-preview-item media-filter-${mediaFilter}`} key={`existing-${item.url}`}
+            style={{ aspectRatio: mediaAspect === 'square' ? '1' : mediaAspect === 'portrait' ? '4 / 5' : undefined }}>
+            {item.mediaType === 'video' ? <video src={mediaUrl(item.url)} controls /> : <img src={mediaUrl(item.url)} alt="Selected post preview" />}
+            <IconButton label={`Remove media ${index + 1}`} className="remove-preview" type="button"
+              onClick={() => setExistingMedia(current => current.filter((_, itemIndex) => itemIndex !== index))}><X size={17} /></IconButton>
+          </div>)}
+          {files.map((file, index) => <div className={`upload-preview-item media-filter-${mediaFilter}`} key={`${file.name}-${index}`}
+            style={{ aspectRatio: mediaAspect === 'square' ? '1' : mediaAspect === 'portrait' ? '4 / 5' : undefined }}>
+            {file.type.startsWith('video/')
+              ? <video src={previewUrls[index]} controls />
+              : <img src={previewUrls[index]} alt="Selected post preview" />}
+            <IconButton label={`Remove new media ${index + 1}`} className="remove-preview" type="button"
+              onClick={() => setFiles(current => current.filter((_, fileIndex) => fileIndex !== index))}><X size={17} /></IconButton>
+          </div>)}
+        </div>}
+        {(existingMedia.length > 0 || files.length > 0) && <div className="media-adjustments">
+          <div><b>Crop</b>{[
+            ['original', 'Original'], ['square', 'Square'], ['portrait', 'Portrait']
+          ].map(([value, label]) => <button key={value} type="button" className={mediaAspect === value ? 'selected' : ''}
+            aria-pressed={mediaAspect === value} onClick={() => setMediaAspect(value)}>{label}</button>)}</div>
+          <div><b>Look</b>{[
+            ['none', 'Natural'], ['warm', 'Warm'], ['mono', 'Mono'], ['bright', 'Bright']
+          ].map(([value, label]) => <button key={value} type="button" className={mediaFilter === value ? 'selected' : ''}
+            aria-pressed={mediaFilter === value} onClick={() => setMediaFilter(value)}>{label}</button>)}</div>
         </div>}
         <div className="composer-tools">
           <div className="media-picker">
-            <label className="media-picker-button"><ImageIcon size={19} /><span>Photo</span>
-              <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={chooseFile} />
+            <label className="media-picker-button"><ImageIcon size={19} /><span>Photos</span>
+              <input type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif" onChange={chooseFiles} />
             </label>
-            <label className="media-picker-button video-tool"><Video size={19} /><span>Video</span>
-              <input type="file" accept="video/mp4,video/webm,video/quicktime" onChange={chooseFile} />
+            <label className="media-picker-button video-tool"><Video size={19} /><span>Videos</span>
+              <input type="file" multiple accept="video/mp4,video/webm,video/quicktime" onChange={chooseFiles} />
             </label>
           </div>
           <span className="character-count">{caption.length}/2200</span>
         </div>
-        {file && <p className="attached-file">{video ? <Video size={15} /> : <ImageIcon size={15} />}{file.name}</p>}
+        {(existingMedia.length > 0 || files.length > 0) && <p className="attached-file">
+          <ImageIcon size={15} />{existingMedia.length + files.length} of 10 media items selected
+        </p>}
         {error && <p className="form-error">{error}</p>}
-        <button className="primary-button composer-submit" disabled={busy || (!caption.trim() && !file)}>
-          {busy ? <><LoaderCircle size={17} className="spin" /> Sharing…</> : <><Send size={17} /> Share post</>}
+        <button className="primary-button composer-submit" disabled={busy || (!caption.trim() && !existingMedia.length && !files.length)}>
+          {busy ? <><LoaderCircle size={17} className="spin" /> {initialPost ? 'Saving…' : 'Sharing…'}</> :
+            <><Send size={17} /> {initialPost ? 'Save changes' : 'Share post'}</>}
         </button>
       </form>
     </section>
@@ -467,7 +747,6 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [caption, setCaption] = useState(initialPost.text || '');
   const [reportOpen, setReportOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const mine = post.authorId?._id === user.id || post.authorId?.id === user.id;
@@ -501,19 +780,6 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
     }
   }
 
-  async function saveCaption(event) {
-    event.preventDefault();
-    try {
-      const result = await request(`/posts/${post._id}`, { method: 'PUT', body: { text: caption } }, token);
-      setPost(result.post);
-      setEditing(false);
-      if (onChanged) onChanged(result.post);
-      toast('Post updated.', 'success');
-    } catch (error) {
-      toast(error.message, 'error');
-    }
-  }
-
   async function sharePost() {
     const link = `${window.location.origin}/posts/${post._id}`;
     try {
@@ -534,24 +800,21 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
       <div className="post-menu-wrap">
         <IconButton label="Post options" onClick={() => setMenuOpen(!menuOpen)}><MoreHorizontal size={21} /></IconButton>
         {menuOpen && <div className="post-menu">
-          {(mine || user.role === 'moderator') && <button onClick={() => { setEditing(true); setMenuOpen(false); }}><Pencil size={15} /> Edit caption</button>}
+          {(mine || user.role === 'moderator') && <button onClick={() => { setEditing(true); setMenuOpen(false); }}><Pencil size={15} /> Edit post</button>}
           {(mine || user.role === 'moderator') && <button className="danger-option" onClick={deletePost}><Trash2 size={15} /> Delete post</button>}
           {!mine && <button onClick={() => { setReportOpen(true); setMenuOpen(false); }}><Flag size={15} /> Report post</button>}
         </div>}
       </div>
     </div>
     {intentLabel && <span className={`post-intent post-intent-${post.intent}`}>{intentLabel}</span>}
-    {editing
-      ? <form className="edit-caption" onSubmit={saveCaption}>
-        <textarea value={caption} onChange={event => setCaption(event.target.value)} maxLength={2200} aria-label="Edit caption" />
-        <button className="primary-button" type="submit"><Check size={16} /> Save</button>
-        <button className="secondary-button" type="button" onClick={() => { setCaption(post.text || ''); setEditing(false); }}>Cancel</button>
-      </form>
-      : post.text && <p className="post-caption">{post.text}</p>}
-    {post.mediaUrl && <div className={`post-media ${post.mediaType === 'video' ? 'is-video' : ''}`}>
-      {post.mediaType === 'video'
-        ? <video src={mediaUrl(post.mediaUrl)} controls preload="metadata" />
-        : <img src={mediaUrl(post.mediaUrl)} alt={post.text ? `Post by ${post.authorId?.name}` : 'Shared photo'} loading="lazy" />}
+    {post.text && <p className="post-caption">{post.text}</p>}
+    {!!postMediaItems(post).length && <div className={`post-media-gallery media-count-${Math.min(postMediaItems(post).length, 4)} media-aspect-${post.mediaAspect || 'original'}`}>
+      {postMediaItems(post).slice(0, 4).map((item, index) => <div key={`${item.url}-${index}`} className={`post-media-item media-filter-${post.mediaFilter || 'none'}`}>
+        {item.mediaType === 'video'
+          ? <video src={mediaUrl(item.url)} controls preload="metadata" />
+          : <img src={mediaUrl(item.url)} alt={post.text ? `Post by ${post.authorId?.name}` : 'Shared photo'} loading="lazy" />}
+        {index === 3 && postMediaItems(post).length > 4 && <span className="media-more-count">+{postMediaItems(post).length - 4}</span>}
+      </div>)}
     </div>}
     <div className="post-actions">
       <button className={liked ? 'is-liked' : ''} onClick={() => toggleAction('like')} disabled={busy}>
@@ -567,6 +830,11 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
     </div>
     {commentsOpen && <Comments post={post} onCountChange={count => setPost(current => ({ ...current, commentCount: count }))} />}
     {reportOpen && <ReportDialog targetType="post" targetId={post._id} onClose={() => setReportOpen(false)} />}
+    {editing && <PostComposer initialPost={post} onClose={() => setEditing(false)} onCreated={updated => {
+      setPost(updated);
+      setEditing(false);
+      if (onChanged) onChanged(updated);
+    }} />}
   </article>;
 }
 
@@ -718,47 +986,62 @@ function DiscoverPage() {
   const [query, setQuery] = useState(searchParams.get('q') || '');
   const [users, setUsers] = useState([]);
   const [posts, setPosts] = useState([]);
+  const [communities, setCommunities] = useState([]);
   const [tab, setTab] = useState('people');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const searchSequence = React.useRef(0);
 
-  async function search(event) {
-    event?.preventDefault();
+  const search = useCallback(async term => {
+    const sequence = ++searchSequence.current;
+    const normalized = term.trim();
     setLoading(true);
     setError('');
-    setSearchParams(query.trim() ? { q: query.trim() } : {});
+    setSearchParams(normalized ? { q: normalized } : {}, { replace: true });
     try {
-      const [peopleResult, postResult] = await Promise.all([
-        request(`/users/search?q=${encodeURIComponent(query)}`, {}, token),
-        request(`/posts?q=${encodeURIComponent(query)}`, {}, token)
+      if (!normalized) {
+        const result = await request('/users/search', {}, token);
+        if (sequence === searchSequence.current) {
+          setUsers(result.users);
+          setPosts([]);
+          setCommunities([]);
+        }
+        return;
+      }
+      const [peopleResult, postResult, communityResult] = await Promise.all([
+        request(`/users/search?q=${encodeURIComponent(normalized)}`, {}, token),
+        request(`/posts?q=${encodeURIComponent(normalized)}`, {}, token),
+        request(`/communities?q=${encodeURIComponent(normalized)}`, {}, token)
       ]);
-      setUsers(peopleResult.users);
-      setPosts(postResult.posts);
+      if (sequence === searchSequence.current) {
+        setUsers(peopleResult.users);
+        setPosts(postResult.posts);
+        setCommunities(communityResult.communities);
+      }
     } catch (searchError) {
-      setError(searchError.message);
+      if (sequence === searchSequence.current) setError(searchError.message);
     } finally {
-      setLoading(false);
+      if (sequence === searchSequence.current) setLoading(false);
     }
-  }
+  }, [setSearchParams, token]);
 
   useEffect(() => {
-    if (searchParams.get('q')) search();
-    else {
-      request('/users/search', {}, token).then(result => setUsers(result.users)).catch(error => setError(error.message));
-    }
-  }, [token]);
+    const timer = window.setTimeout(() => search(query), 300);
+    return () => window.clearTimeout(timer);
+  }, [query, search]);
 
   return <div className="content-page">
     <div className="page-intro"><div><p className="eyebrow">FIND YOUR PEOPLE</p><h1>Explore</h1><p>Discover conversations and communities that feel like you.</p></div></div>
-    <form className="discover-search" onSubmit={search}>
-      <Search size={20} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search people or posts…" aria-label="Search people or posts" />
+    <form className="discover-search" onSubmit={event => { event.preventDefault(); search(query); }}>
+      <Search size={20} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search people, posts or communities…" aria-label="Search people, posts or communities" />
       <button className="primary-button">Search</button>
     </form>
     <div className="feed-tabs discover-tabs">
       <button className={tab === 'people' ? 'selected' : ''} onClick={() => setTab('people')}>People <span>{users.length}</span></button>
       <button className={tab === 'posts' ? 'selected' : ''} onClick={() => setTab('posts')}>Posts <span>{posts.length}</span></button>
+      <button className={tab === 'communities' ? 'selected' : ''} onClick={() => setTab('communities')}>Communities <span>{communities.length}</span></button>
     </div>
-    {error && <div className="error-card"><p>{error}</p><button className="secondary-button" onClick={search}>Try again</button></div>}
+    {error && <div className="error-card"><p>{error}</p><button className="secondary-button" onClick={() => search(query)}>Try again</button></div>}
     {loading && <p className="loading-more">Looking around…</p>}
     {!loading && tab === 'people' && <div className="people-list">
       {users.filter(person => person._id !== user.id).map(person => <div className="person-card" key={person._id}>
@@ -772,7 +1055,14 @@ function DiscoverPage() {
       {posts.map(post => <PostCard key={post._id} post={post} />)}
       {!posts.length && <div className="empty-card"><h2>No posts found</h2><p>Try another search to find a conversation.</p></div>}
     </div>}
-    {!loading && !query && <p className="muted small-copy discovery-hint">Try searching by a name, username, or phrase from a post.</p>}
+    {!loading && tab === 'communities' && <div className="community-grid search-community-grid">
+      {communities.map(community => <Link key={community._id} to={`/communities/${community._id}`} className="community-card-new">
+        <div className="community-cover"><span>{community.name.slice(0, 1).toUpperCase()}</span><small>{community.isMember ? 'MEMBER' : 'OPEN'}</small></div>
+        <div className="community-card-content"><h2>{community.name}</h2><p>{community.description}</p><div><UsersRound size={15} /> {community.memberCount} members</div></div>
+      </Link>)}
+      {!communities.length && <div className="empty-card"><h2>No communities found</h2><p>Try a different search.</p></div>}
+    </div>}
+    {!loading && !query && <p className="muted small-copy discovery-hint">Search a name, username, post caption, or community.</p>}
   </div>;
 }
 
@@ -806,11 +1096,15 @@ function ProfilePage() {
       <div className="profile-main">
         <Avatar user={profile} size="profile" />
         <div className="profile-heading">
-          <div><h1>{profile.name}</h1><span>@{profile.username}</span></div>
+          <div><h1>{profile.name}</h1><span>@{profile.username}{profile.isPrivate && <LockKeyhole size={13} aria-label="Private account" />}</span></div>
           <div className="profile-actions">
             {profile.isSelf
               ? <Link className="secondary-button" to="/settings/profile"><Pencil size={16} /> Edit profile</Link>
-              : <><MessageProfileButton person={profile} /><FollowButton person={profile} onChange={result => setProfile(current => ({ ...current, isFollowing: result.following, followersCount: result.followersCount }))} /></>}
+              : <><MessageProfileButton person={profile} /><FollowButton person={profile} onChange={result => setProfile(current => ({
+                ...current, isFollowing: result.following, followRequested: result.requested,
+                isContentVisible: !current.isPrivate || result.following,
+                followersCount: result.followersCount
+              }))} /></>}
             {!profile.isSelf && <IconButton label="Report user" onClick={() => setReportOpen(true)}><Flag size={19} /></IconButton>}
           </div>
         </div>
@@ -825,8 +1119,12 @@ function ProfilePage() {
     </section>
     <div className="profile-tabs"><button className={tab === 'posts' ? 'selected' : ''} onClick={() => setTab('posts')}>Posts</button><button className={tab === 'about' ? 'selected' : ''} onClick={() => setTab('about')}>About</button></div>
     {tab === 'posts' && <div className="profile-feed">
-      {!posts.length && <div className="empty-card"><h2>No posts yet</h2><p>When {profile.isSelf ? 'you share something' : `${profile.name} shares something`}, it will show up here.</p></div>}
-      {posts.map(post => <PostCard key={post._id} post={post} onChanged={updatePost} />)}
+      {profile.isPrivate && !profile.isContentVisible && <div className="empty-card private-profile-card">
+        <span className="empty-icon"><LockKeyhole size={23} /></span><h2>This account is private</h2>
+        <p>Follow this member to see their posts and statuses.</p>
+      </div>}
+      {profile.isContentVisible !== false && !posts.length && <div className="empty-card"><h2>No posts yet</h2><p>When {profile.isSelf ? 'you share something' : `${profile.name} shares something`}, it will show up here.</p></div>}
+      {profile.isContentVisible !== false && posts.map(post => <PostCard key={post._id} post={post} onChanged={updatePost} />)}
     </div>}
     {tab === 'about' && <div className="about-card"><p className="eyebrow">ABOUT {profile.name.split(' ')[0].toUpperCase()}</p><h2>A little more about this person</h2><p>{profile.bio || 'No bio added yet.'}</p><div className="interest-tags">{(profile.interests || []).map(interest => <span key={interest}>{interest}</span>)}</div></div>}
     {reportOpen && <ReportDialog targetType="user" targetId={profile._id} onClose={() => setReportOpen(false)} />}
@@ -981,11 +1279,27 @@ function ChatPanel({ conversationId, onBack }) {
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
+  const [file, setFile] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [replyTo, setReplyTo] = useState(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const messageEnd = React.useRef(null);
   const composerRef = React.useRef(null);
+  const typingTimer = React.useRef(null);
+  const typingActive = React.useRef(false);
+  const lastTypingSent = React.useRef(0);
+
+  useEffect(() => {
+    if (!file) {
+      setPreviewUrl('');
+      return undefined;
+    }
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
 
   useEffect(() => {
     let active = true;
@@ -1013,21 +1327,75 @@ function ChatPanel({ conversationId, onBack }) {
 
   useEffect(() => {
     messageEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages]);
+  }, [messages[messages.length - 1]?._id]);
+
+  function setTypingState(typing) {
+    request(`/conversations/${conversationId}/typing`, {
+      method: 'PUT',
+      body: { typing }
+    }, token).catch(typingError => setError(typingError.message));
+  }
+
+  function stopTyping() {
+    window.clearTimeout(typingTimer.current);
+    if (typingActive.current) {
+      typingActive.current = false;
+      setTypingState(false);
+    }
+  }
+
+  function updateText(value) {
+    setText(value);
+    if (!value.trim()) {
+      stopTyping();
+      return;
+    }
+    const now = Date.now();
+    if (!typingActive.current || now - lastTypingSent.current > 2000) {
+      typingActive.current = true;
+      lastTypingSent.current = now;
+      setTypingState(true);
+    }
+    window.clearTimeout(typingTimer.current);
+    typingTimer.current = window.setTimeout(stopTyping, 1800);
+  }
+
+  function chooseFile(event) {
+    const selected = event.target.files?.[0];
+    event.target.value = '';
+    if (!selected) return;
+    const image = selected.type.startsWith('image/');
+    const video = selected.type.startsWith('video/');
+    if ((!image && !video) || (image && selected.size > 12 * 1024 * 1024) ||
+      (video && selected.size > 50 * 1024 * 1024)) {
+      setError(image ? 'Photos must be 12 MB or smaller.' :
+        video ? 'Videos must be 50 MB or smaller.' : 'Choose a supported image or video.');
+      return;
+    }
+    setError('');
+    setFile(selected);
+  }
 
   async function send(event) {
     event.preventDefault();
     const value = text.trim();
-    if (!value || busy) return;
+    if ((!value && !file) || busy) return;
     setBusy(true);
     setError('');
+    stopTyping();
     try {
+      const body = new FormData();
+      body.append('text', value);
+      if (replyTo) body.append('replyToId', replyTo._id);
+      if (file) body.append('media', file);
       const result = await request(`/conversations/${conversationId}/messages`, {
         method: 'POST',
-        body: { text: value }
+        body
       }, token);
       setMessages(current => [...current, result.message]);
       setText('');
+      setFile(null);
+      setReplyTo(null);
     } catch (sendError) {
       setError(sendError.message);
     } finally {
@@ -1036,13 +1404,17 @@ function ChatPanel({ conversationId, onBack }) {
   }
 
   const other = conversation?.participants.find(participant => participant._id !== user.id);
+  const otherTyping = conversation?.typingUsers?.some(item =>
+    String(item.userId?._id || item.userId) !== user.id &&
+    new Date(item.expiresAt).getTime() > Date.now());
   const lastOwnMessageId = messages.slice().reverse()
     .find(message => message.senderId?._id === user.id)?._id;
   return <div className="chat-panel">
     <header className="chat-header">
       <button className="chat-back" onClick={onBack} aria-label="Back to messages"><ArrowLeft size={19} /></button>
       <Avatar user={other} size="small" />
-      <span><b>{other?.name || 'Conversation'}</b><small>{other ? `@${other.username}` : 'Private conversation'}</small></span>
+      <span><b>{other?.name || 'Conversation'}</b><small>{otherTyping ? <span className="typing-indicator">Typing<span>…</span></span> :
+        other ? `@${other.username}` : 'Private conversation'}</small></span>
       {other && <Link className="chat-profile-link" to={`/u/${other.username}`}>View profile</Link>}
     </header>
     <div className="chat-messages" aria-live="polite">
@@ -1062,18 +1434,45 @@ function ChatPanel({ conversationId, onBack }) {
         const mine = message.senderId?._id === user.id;
         const seen = mine && message._id === lastOwnMessageId &&
           message.readBy?.some(readerId => String(readerId?._id || readerId) !== user.id);
-        return <div key={message._id} className={`message-row ${mine ? 'mine' : ''}`}>
+        return <div id={`message-${message._id}`} key={message._id} className={`message-row ${mine ? 'mine' : ''}`}>
           {!mine && <Avatar user={message.senderId} size="tiny" />}
-          <div className="message-bubble"><p>{message.text}</p><small>{timeAgo(message.createdAt)}
-            {mine && message._id === lastOwnMessageId ? ` · ${seen ? 'Seen' : 'Sent'}` : ''}
-          </small></div>
+          <div className="message-bubble">
+            {message.replyTo && <button className="message-reply-preview" onClick={() =>
+              document.getElementById(`message-${message.replyTo._id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })}>
+              <b>Replying to {message.replyTo.senderId?.name || 'a message'}</b>
+              <span>{message.replyTo.text || (message.replyTo.mediaType === 'video' ? 'Video' : 'Photo')}</span>
+            </button>}
+            {message.mediaUrl && <div className="message-media">
+              {message.mediaType === 'video'
+                ? <video src={mediaUrl(message.mediaUrl)} controls preload="metadata" />
+                : <img src={mediaUrl(message.mediaUrl)} alt="Message attachment" loading="lazy" />}
+            </div>}
+            {message.text && <p>{message.text}</p>}
+            <div className="message-meta"><small>{timeAgo(message.createdAt)}</small>
+              {mine && message._id === lastOwnMessageId && <span className={`message-read-state ${seen ? 'seen' : ''}`}>
+                {seen ? <CheckCheck size={13} /> : <Check size={13} />}{seen ? 'Seen' : 'Sent'}
+              </span>}
+              <button onClick={() => { setReplyTo(message); composerRef.current?.focus(); }}
+              aria-label="Reply to message"><Reply size={14} /></button></div>
+          </div>
         </div>;
       })}
       <div ref={messageEnd} />
     </div>
     {error && <p className="form-error chat-error">{error}</p>}
+    {replyTo && <div className="chat-replying-to">
+      <span><b>Replying to {replyTo.senderId?.name || 'message'}</b><small>{replyTo.text || (replyTo.mediaType === 'video' ? 'Video' : 'Photo')}</small></span>
+      <IconButton label="Cancel reply" onClick={() => setReplyTo(null)}><X size={16} /></IconButton>
+    </div>}
+    {previewUrl && <div className="chat-attachment-preview">
+      {file.type.startsWith('video/') ? <video src={previewUrl} controls /> : <img src={previewUrl} alt="Message attachment preview" />}
+      <IconButton label="Remove attachment" onClick={() => setFile(null)}><X size={16} /></IconButton>
+    </div>}
     <form className="chat-compose" onSubmit={send}>
-      <textarea ref={composerRef} value={text} onChange={event => setText(event.target.value)}
+      <label className="chat-attach-button" aria-label="Attach a photo or video" title="Attach a photo or video">
+        <ImageIcon size={19} /><input type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime" onChange={chooseFile} />
+      </label>
+      <textarea ref={composerRef} value={text} onChange={event => updateText(event.target.value)}
         onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault();
@@ -1081,7 +1480,7 @@ function ChatPanel({ conversationId, onBack }) {
           }
         }}
         placeholder="Write a message…" aria-label="Write a message" rows={1} maxLength={2000} />
-      <button className="primary-button" type="submit" disabled={busy || !text.trim()} aria-label="Send message">
+      <button className="primary-button" type="submit" disabled={busy || (!text.trim() && !file)} aria-label="Send message">
         {busy ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}
       </button>
     </form>
@@ -1114,6 +1513,7 @@ function ProfileSettingsPage() {
   const [name, setName] = useState(user.name);
   const [bio, setBio] = useState(user.bio || '');
   const [interests, setInterests] = useState((user.interests || []).join(', '));
+  const [isPrivate, setIsPrivate] = useState(Boolean(user.isPrivate));
   const [busy, setBusy] = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [error, setError] = useState('');
@@ -1128,6 +1528,7 @@ function ProfileSettingsPage() {
         body: {
           name,
           bio,
+          isPrivate,
           interests: interests.split(',').map(value => value.trim()).filter(Boolean)
         }
       }, token);
@@ -1180,9 +1581,79 @@ function ProfileSettingsPage() {
       <label className="field-label">Interests <span className="label-hint">Separate with commas</span>
         <input value={interests} onChange={event => setInterests(event.target.value)} placeholder="Photography, books, gardening" />
       </label>
+      <label className="privacy-setting">
+        <input type="checkbox" checked={isPrivate} onChange={event => setIsPrivate(event.target.checked)} />
+        <span><b><LockKeyhole size={16} /> Private account</b><small>New followers need your approval before they can see your posts and statuses.</small></span>
+      </label>
       {error && <p className="form-error">{error}</p>}
       <div className="settings-footer"><span className="muted">@{user.username}</span><button className="primary-button" disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</button></div>
     </form>
+  </div>;
+}
+
+function FollowRequestsPage() {
+  const { token } = useAuth();
+  const toast = useToast();
+  const [requests, setRequests] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [busyId, setBusyId] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    async function loadRequests() {
+      try {
+        const result = await request('/follow-requests', {}, token);
+        if (active) {
+          setRequests(result.requests);
+          setError('');
+        }
+      } catch (loadError) {
+        if (active) setError(loadError.message);
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+    loadRequests();
+    const timer = window.setInterval(loadRequests, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [token]);
+
+  async function respond(item, status) {
+    setBusyId(item._id);
+    setError('');
+    try {
+      await request(`/follow-requests/${item._id}`, { method: 'PATCH', body: { status } }, token);
+      setRequests(current => current.filter(requestItem => requestItem._id !== item._id));
+      toast(status === 'accepted' ? 'Follow request accepted.' : 'Follow request declined.', 'success');
+    } catch (actionError) {
+      setError(actionError.message);
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  return <div className="content-page">
+    <div className="page-intro"><div><p className="eyebrow">YOUR CIRCLE, YOUR CHOICE</p><h1>Follow requests</h1><p>Approve the people who can see your private posts and statuses.</p></div></div>
+    {error && <ErrorState message={error} />}
+    {loading && <FeedSkeleton />}
+    {!loading && !requests.length && <div className="empty-card"><span className="empty-icon"><UserPlus size={23} /></span><h2>No requests waiting</h2><p>New requests will appear here when someone wants to follow you.</p></div>}
+    <div className="people-list">{requests.map(item => {
+      const person = item.fromUserId;
+      return <div className="person-card follow-request-card" key={item._id}>
+        {person ? <Link to={`/u/${person.username}`}><Avatar user={person} size="large" /></Link> : <Avatar user={{ name: 'Member' }} size="large" />}
+        <div className="person-info">{person ? <Link to={`/u/${person.username}`}><b>{person.name}</b></Link> : <b>Common Ground member</b>}
+          <small>{person ? `@${person.username} · ${timeAgo(item.createdAt)}` : timeAgo(item.createdAt)}</small>
+          <p>{person?.bio || 'Would like to follow your profile.'}</p></div>
+        <button className="secondary-button" disabled={Boolean(busyId)} onClick={() => respond(item, 'declined')}>Decline</button>
+        <button className="primary-button" disabled={Boolean(busyId)} onClick={() => respond(item, 'accepted')}>
+          {busyId === item._id ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />} Accept
+        </button>
+      </div>;
+    })}</div>
   </div>;
 }
 
@@ -1318,13 +1789,18 @@ function NotificationsPage() {
     try {
       const result = await request('/notifications', {}, token);
       setNotifications(result.notifications);
+      setError('');
     } catch (loadError) {
       setError(loadError.message);
     } finally {
       setLoading(false);
     }
   }
-  useEffect(() => { load(); }, [token]);
+  useEffect(() => {
+    load();
+    const timer = window.setInterval(load, 15000);
+    return () => window.clearInterval(timer);
+  }, [token]);
   async function markAllRead() {
     try {
       await request('/notifications/read', { method: 'POST' }, token);
@@ -1333,22 +1809,57 @@ function NotificationsPage() {
     } catch (markError) {
       toast(markError.message, 'error');
     }
+    async function markRead(item) {
+      if (item.readAt) return;
+      try {
+        await request(`/notifications/${item._id}/read`, { method: 'POST' }, token);
+        setNotifications(current => current.map(notification =>
+          notification._id === item._id ? { ...notification, readAt: new Date().toISOString() } : notification));
+      } catch (markError) {
+        toast(markError.message, 'error');
+      }
+    }
   }
   const unread = notifications.some(item => !item.readAt);
   return <div className="content-page"><div className="page-intro"><div><p className="eyebrow">YOUR COMMUNITY</p><h1>Notifications</h1><p>See what’s happening around you.</p></div>{unread && <button className="secondary-button" onClick={markAllRead}><Check size={16} /> Mark all read</button>}</div>
     {error && <ErrorState message={error} />}{loading && <FeedSkeleton />}
     {!loading && !notifications.length && <div className="empty-card"><span className="empty-icon"><Bell size={23} /></span><h2>All quiet here</h2><p>Likes, replies and new followers will show up here.</p></div>}
-    <div className="notification-list">{notifications.map(item => <NotificationItem key={item._id} item={item} />)}</div>
+    <div className="notification-list">{notifications.map(item => <NotificationItem key={item._id} item={item} onRead={markRead} />)}</div>
   </div>;
 }
 
-function NotificationItem({ item }) {
+function NotificationItem({ item, onRead }) {
   const actor = item.actorId || {};
-  const label = item.type === 'like' ? 'liked your post' : item.type === 'comment' ? 'commented on your post' : item.type === 'follow' ? 'started following you' : 'shared a community update';
-  const icon = item.type === 'like' ? <Heart size={18} /> : item.type === 'comment' ? <MessageCircle size={18} /> : <UserPlus size={18} />;
-  return <Link to={item.type === 'follow' ? `/u/${actor.username}` : '/'} className={`notification-item ${item.readAt ? '' : 'unread'}`}>
-    <Avatar user={actor} size="small" /><span className="notification-icon">{icon}</span>
-    <span className="notification-copy"><b>{actor.name || 'Someone'}</b> {label}<small>{timeAgo(item.createdAt)}</small></span>
+  const labels = {
+    like: 'liked your post',
+    comment: 'commented on your post',
+    follow: 'started following you',
+    follow_request: 'asked to follow your private account',
+    follow_accepted: 'accepted your follow request',
+    message: 'sent you a message',
+    community: 'shared a community update'
+  };
+  const icons = {
+    like: <Heart size={18} />,
+    comment: <MessageCircle size={18} />,
+    follow: <UserPlus size={18} />,
+    follow_request: <Clock3 size={18} />,
+    follow_accepted: <UserCheck size={18} />,
+    message: <MessageSquare size={18} />,
+    community: <UsersRound size={18} />
+  };
+  const to = item.type === 'follow' || item.type === 'follow_accepted'
+    ? `/u/${actor.username}`
+    : item.type === 'follow_request'
+      ? '/follow-requests'
+      : item.type === 'message'
+        ? `/messages/${item.entityId}`
+        : item.type === 'community'
+          ? '/communities'
+          : `/posts/${item.entityId}`;
+  return <Link to={to} onClick={() => onRead(item)} className={`notification-item ${item.readAt ? '' : 'unread'}`}>
+    <Avatar user={actor} size="small" /><span className="notification-icon">{icons[item.type] || <Bell size={18} />}</span>
+    <span className="notification-copy"><b>{actor.name || 'Someone'}</b> {labels[item.type] || 'shared an update'}<small>{timeAgo(item.createdAt)}</small></span>
   </Link>;
 }
 
@@ -1604,6 +2115,7 @@ function App() {
       <Route path="/u/:username" element={<Protected><Shell><ProfilePage /></Shell></Protected>} />
       <Route path="/u/:username/:relationship" element={<Protected><Shell><RelationshipPage /></Shell></Protected>} />
       <Route path="/settings/profile" element={<Protected><Shell><ProfileSettingsPage /></Shell></Protected>} />
+      <Route path="/follow-requests" element={<Protected><Shell><FollowRequestsPage /></Shell></Protected>} />
       <Route path="/communities" element={<Protected><Shell><CommunitiesPage /></Shell></Protected>} />
       <Route path="/communities/new" element={<Protected><Shell><NewCommunityPage /></Shell></Protected>} />
       <Route path="/communities/:id" element={<Protected><Shell><CommunityPage /></Shell></Protected>} />

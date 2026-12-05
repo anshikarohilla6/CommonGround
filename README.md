@@ -8,12 +8,14 @@ Common Ground is a minimalist social media and community platform built for the 
 - Google sign-in with verified ID-token validation, when the same Google OAuth client ID is configured on the client and API.
 - Unique, lowercase usernames with server-side validation.
 - Password recovery using expiring, single-use reset links sent over configured SMTP.
-- Editable profiles with avatar uploads, public/profile feeds, user discovery, follow/unfollow, likes, threaded comments/replies, bookmarks, and working post permalinks.
-- Persistent one-to-one direct messages with unread indicators, read receipts, prompt starters, message history, and automatic refresh.
-- Photo and video posts with previews, captions, and server-validated uploads (12 MB per photo; 50 MB per video).
+- Editable profiles with avatar uploads, public/private visibility, approval-based follow requests, likes, threaded comments/replies, bookmarks, and working post permalinks.
+- Persistent one-to-one direct messages with unread notifications, read receipts, typing indicators, replies, photo/video attachments, and automatic refresh.
+- Posts with up to 10 photos/videos, inline media previews and crop/filter presentation controls, editable captions/media, and server-validated uploads (12 MB per photo; 50 MB per video).
+- Status stories with optional text or photo/video, view tracking, and automatic 24-hour expiry.
+- Debounced people/post/community discovery backed by MongoDB search indexes.
 - Optional post context labels (question, celebration, support, or just sharing) to make it clear how others can respond.
 - Communities: create, join/leave, role-bearing membership, and member-only post creation.
-- Persistent MongoDB models for all core social features; notifications and reports are produced through protected API endpoints.
+- Persistent MongoDB models for all core social features; like, comment, follow, follow-request, and message notifications are recipient-scoped and individually markable as read.
 - Ownership enforcement: authors may delete only their own posts; moderators may delete any post. Community posting requires membership.
 - Responsive, component-based React interface with loading, empty, invalid-input, duplicate-action, and API-error states.
 
@@ -60,7 +62,7 @@ The browser is a presentation and state layer only. It never makes authorization
 ```text
 React client
   -> REST API (auth middleware -> role/ownership checks -> controllers)
-     -> MongoDB (User, Post, Comment, Community, Conversation, Message, Notification, Report)
+     -> MongoDB (User, FollowRequest, Story, Post, Comment, Community, Conversation, Message, Notification, Report)
 ```
 
 ## Key REST endpoints
@@ -71,16 +73,22 @@ React client
 | POST | `/api/auth/google` | Verify a Google ID token and start a session |
 | POST | `/api/auth/forgot-password`, `/api/auth/reset-password` | Request a reset email and use its expiring token |
 | GET/POST | `/api/conversations` | List or start direct conversations |
-| GET/POST | `/api/conversations/:id/messages` | Read or send direct messages |
+| GET/POST | `/api/conversations/:id/messages` | Read or send direct messages and media |
+| PUT | `/api/conversations/:id/typing` | Publish a short-lived typing indicator |
 | GET/POST | `/api/posts` | Home feed and post creation |
+| PUT | `/api/posts/:id` | Edit a post caption or its selected media |
 | POST | `/api/posts/:id/like`, `/bookmark` | Toggle interactions |
 | GET/POST | `/api/posts/:id/comments` | Read or add comments/replies |
 | GET | `/api/posts/:id` | Load a post permalink |
 | POST | `/api/uploads` | Upload an image or video |
 | DELETE | `/api/posts/:id` | Author/moderator-only deletion |
-| GET/POST | `/api/users/:username`, `/api/users/:id/follow` | Profile and follow relationship |
+| GET/POST | `/api/users/:username`, `/api/users/:id/follow` | Profile and follow relationship/request |
+| GET | `/api/follow-requests` | List incoming private-account requests |
+| PATCH | `/api/follow-requests/:id` | Approve or decline a follow request |
+| GET/POST | `/api/stories` | Read active status stories or share one that expires after 24 hours |
 | GET/POST | `/api/communities`, `/api/communities/:id/join` | Community discovery, creation, joining |
 | GET | `/api/notifications` | Recipient-scoped activity stream |
+| GET | `/api/notifications/unread-count` | Activity badge count |
 | POST | `/api/reports` | Report a user or post |
 | GET | `/api/moderation/reports` | Moderator-only report queue |
 
@@ -98,4 +106,4 @@ For the capstone scale, a modular monolith keeps deployment and debugging manage
 
 ## Handbook coverage
 
-The required social modules are represented in the data model and API: profiles, image/video posts, feed/discovery, like/comment/reply/bookmark/share, follows, direct messages, communities, notifications, reporting, and moderation. The interface implements the core user journey: register or sign in with Google -> complete/read profile -> follow/join -> create a photo/video or text post -> interact and message -> see persisted data after refresh. Email-based password reset is not configured in this local demo.
+The required social modules are represented in the data model and API: profiles, multi-media posts, expiring statuses, feed/discovery, like/comment/reply/bookmark/share, private follow requests, direct messages, communities, notifications, reporting, and moderation. The interface implements the core user journey: register or sign in with Google -> complete/read profile -> follow/join -> create or edit a post/status -> interact and message -> see persisted data after refresh. Email-based password reset is not configured in this local demo.
