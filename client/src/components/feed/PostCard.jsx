@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Bookmark, ChevronLeft, ChevronRight, Flag, Heart, MessageCircle,
-  MoreHorizontal, Pencil, Send, Trash2
+  Bookmark, ChevronLeft, ChevronRight, Flag, Heart, MessageCircle, MoreHorizontal,
+  Music2, Pencil, Send, Trash2
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { mediaUrl, postMediaItems, request, timeAgo } from '../../lib/api.js';
+import { mediaUrl, postMediaItems, POST_INTENT_LABELS, request, timeAgo } from '../../lib/api.js';
 import { useAuth, useToast } from '../../context/AppContext.jsx';
 import { Avatar, IconButton, PostMediaImage } from '../common.jsx';
 import { Comments, ReportDialog } from './PostInteractions.jsx';
