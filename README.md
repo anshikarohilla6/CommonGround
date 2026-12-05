@@ -41,7 +41,7 @@ The included `render.yaml` defines a free Render web service for the API and a s
 1. Push this project to a GitHub repository. Do not upload `.env` files; the repository ignores them.
 2. Create a MongoDB Atlas free cluster, a database user with a strong unique password, and a database named `common_ground`. Copy the Atlas connection string and replace its password placeholder. The API sets `authSource=admin` for Atlas `mongodb+srv` URIs unless the URI already specifies an auth source.
 3. In Render, choose **New → Blueprint**, connect the GitHub repository, and deploy the `render.yaml` blueprint. Set `MONGODB_URI` to the Atlas connection string when prompted. Keep the generated `JWT_SECRET`.
-4. The blueprint expects `https://common-ground-api.onrender.com` and `https://common-ground-web.onrender.com`. If Render assigns different URLs, update `CLIENT_URL` on the API and `VITE_API_URL` on the client to match, then redeploy the client.
+4. The current Render URLs are `https://common-ground-api-y39q.onrender.com` and `https://common-ground-web.onrender.com`. If Render assigns different URLs, update `CLIENT_URL` on the API and `VITE_API_URL` on the client to match, then redeploy the client.
 5. In Atlas Network Access, allow connections from the deployed API. Render's free service uses changing outbound IPs, so for a demo you may need Atlas's `0.0.0.0/0` access rule; protect it with a strong database password and remove the rule when no longer needed. Never share the connection string.
 6. Share the Render static-site URL with your friend. Both people create accounts there and can message each other. Free API instances may sleep when idle and take a short time to wake up.
 

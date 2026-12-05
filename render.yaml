@@ -21,4 +21,4 @@ services:
     staticPublishPath: client/dist
     envVars:
       - key: VITE_API_URL
-        value: https://common-ground-api.onrender.com/api
+        value: https://common-ground-api-y39q.onrender.com/api
