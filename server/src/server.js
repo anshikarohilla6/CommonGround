@@ -910,7 +910,15 @@ app.use((error, req, res, next) => {
   return res.status(status).json({ message });
 });
 
-mongoose.connect(process.env.MONGODB_URI)
+async function connectToDatabase() {
+  const uri = new URL(process.env.MONGODB_URI);
+  if (uri.protocol === 'mongodb+srv:' && !uri.searchParams.has('authSource')) {
+    uri.searchParams.set('authSource', 'admin');
+  }
+  await mongoose.connect(uri.toString());
+}
+
+connectToDatabase()
   .then(() => app.listen(PORT, () => console.log(`API listening on :${PORT}`)))
   .catch(error => {
     console.error('MongoDB connection failed:', error.message);
