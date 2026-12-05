@@ -217,9 +217,11 @@ export function StoryViewer({ group, token, user, onClose, onDeleted, onSeen, on
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [commentBusy, setCommentBusy] = useState(false);
   const [likeBusy, setLikeBusy] = useState(false);
+  const [failedMediaUrl, setFailedMediaUrl] = useState('');
   const [storyOverrides, setStoryOverrides] = useState({});
   const baseStory = group.stories[index];
   const story = baseStory ? { ...baseStory, ...storyOverrides[baseStory._id] } : null;
+  const storyMediaUrl = story?.mediaUrl ? mediaUrl(story.mediaUrl) : '';
   const ownStory = String(group.author._id) === user.id;
 
   function updateCurrentStory(id, updates) {
@@ -256,6 +258,8 @@ export function StoryViewer({ group, token, user, onClose, onDeleted, onSeen, on
       .finally(() => { if (active) setCommentsLoading(false); });
     return () => { active = false; };
   }, [story?._id, token, onChanged, commentsOpen]);
+
+  useEffect(() => setFailedMediaUrl(''), [story?._id, storyMediaUrl]);
 
   if (!story) return null;
 
@@ -333,9 +337,12 @@ export function StoryViewer({ group, token, user, onClose, onDeleted, onSeen, on
         <IconButton label="Close status" onClick={onClose}><X size={19} /></IconButton>
       </header>
       <div className={`story-viewer-content ${story.mediaType === 'video' ? 'is-video' : ''}`}>
-        {story.mediaUrl && (story.mediaType === 'video'
-          ? <video src={mediaUrl(story.mediaUrl)} controls autoPlay />
-          : <img src={mediaUrl(story.mediaUrl)} alt={`${group.author.name}'s status`} />)}
+        {storyMediaUrl && (failedMediaUrl === storyMediaUrl
+          ? <span className="story-media-fallback" role="status">This status media couldn’t be loaded.</span>
+          : story.mediaType === 'video'
+            ? <video src={storyMediaUrl} controls autoPlay onError={() => setFailedMediaUrl(storyMediaUrl)} />
+            : <img src={storyMediaUrl} alt={`${group.author.name}'s status`}
+              onError={() => setFailedMediaUrl(storyMediaUrl)} />)}
         {story.text && <p>{story.text}</p>}
       </div>
       {story.musicUrl && <div className="story-audio-player">

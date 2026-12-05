@@ -25,9 +25,11 @@ export function PostMediaImage({ src, alt }) {
 
 export function Avatar({ user, size = 'normal', className = '' }) {
   const name = user?.name || user?.username || 'Common Ground member';
+  const imageUrl = mediaUrl(user?.avatarUrl);
+  const [failedImageUrl, setFailedImageUrl] = useState('');
   return <span className={`avatar avatar-${size} ${className}`}>
-    {user?.avatarUrl
-      ? <img src={mediaUrl(user.avatarUrl)} alt={`${name}'s profile`} />
+    {imageUrl && failedImageUrl !== imageUrl
+      ? <img src={imageUrl} alt={`${name}'s profile`} onError={() => setFailedImageUrl(imageUrl)} />
       : <span aria-hidden="true">{name.slice(0, 1).toUpperCase()}</span>}
   </span>;
 }

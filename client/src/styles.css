@@ -729,6 +729,7 @@ body { font-size: 16px; }
 .story-view-count { display: inline-flex; align-items: center; gap: 4px; }
 .story-viewer-content { position: relative; display: grid; flex: 1; place-items: center; min-height: 0; overflow: hidden; background: #09090c; }
 .story-viewer-content img, .story-viewer-content video { width: 100%; height: 100%; object-fit: contain; }
+.story-media-fallback { max-width: 80%; padding: 14px 18px; color: #ffffffc9; background: #0005; border: 1px solid #ffffff24; border-radius: 12px; text-align: center; font-size: 12px; }
 .story-viewer-content p { position: absolute; right: 14px; bottom: 13px; left: 14px; padding: 10px 12px; margin: 0; color: white; background: #0008; border-radius: 10px; text-align: center; font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .story-viewer-content:not(:has(img,video)) { background: linear-gradient(140deg,#286853,#795c8e); }
 .story-viewer-content:not(:has(img,video)) p { position: static; padding: 28px; background: transparent; font: 700 25px Manrope,sans-serif; }
