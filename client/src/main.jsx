@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import { createRoot } from 'react-dom/client';
 import {
   ArrowLeft, ArrowUpRight, Bell, Bookmark, Camera, Check, CheckCheck, ChevronDown,
-  ChevronLeft, ChevronRight, CirclePlus, Clock3, Compass, Eye, Flag, Heart, House,
+  ChevronLeft, ChevronRight, Clock3, Compass, Eye, Flag, Heart, House,
   Image as ImageIcon, LoaderCircle, LockKeyhole, LogOut, MessageCircle, MessageSquare,
   MoreHorizontal, Pencil, Plus, Reply, Search, Send, Settings, Shield, Trash2,
   UserCheck, UserPlus, UsersRound, Video, X
@@ -64,6 +64,16 @@ function mediaUrl(url) {
 function postMediaItems(post) {
   if (Array.isArray(post?.media) && post.media.length) return post.media;
   return post?.mediaUrl ? [{ url: post.mediaUrl, mediaType: post.mediaType }] : [];
+}
+
+function PostMediaImage({ src, alt }) {
+  const [unavailable, setUnavailable] = useState(false);
+  if (unavailable) {
+    return <span className="media-fallback" role="img" aria-label="Image unavailable">
+      <ImageIcon size={28} /><small>Image unavailable</small>
+    </span>;
+  }
+  return <img src={src} alt={alt} loading="lazy" onError={() => setUnavailable(true)} />;
 }
 
 function Avatar({ user, size = 'normal', className = '' }) {
@@ -429,12 +439,17 @@ function StoryTray() {
   }
 
   return <section className="story-tray" aria-label="Statuses">
-    <button className={`story-entry add-story ${ownGroup?.stories.some(story => !story.viewedByMe) ? 'has-unseen' : ''}`}
-      onClick={() => ownGroup ? setViewing(ownGroup) : setComposerOpen(true)}>
-      <span className="story-avatar-wrap"><Avatar user={user} size="large" /><span className="story-add-icon"><Plus size={14} /></span></span>
-      <small>{ownGroup ? 'Your status' : 'Add status'}</small>
-    </button>
-    {ownGroup && <button className="story-add-more" onClick={() => setComposerOpen(true)} aria-label="Add another status"><CirclePlus size={19} /></button>}
+    <div className="story-own-wrap">
+      <button className={`story-entry add-story ${ownGroup?.stories.some(story => !story.viewedByMe) ? 'has-unseen' : ''}`}
+        onClick={() => ownGroup ? setViewing(ownGroup) : setComposerOpen(true)}>
+        <span className="story-avatar-wrap">
+          <Avatar user={user} size="large" />
+          {!ownGroup && <span className="story-add-icon"><Plus size={14} /></span>}
+        </span>
+        <small>{ownGroup ? 'Your status' : 'Add status'}</small>
+      </button>
+      {ownGroup && <button className="story-add-more" onClick={() => setComposerOpen(true)} aria-label="Add another status"><Plus size={14} /></button>}
+    </div>
     {groups.filter(group => group.author._id !== user.id).map(group => <button key={group.author._id}
       className={`story-entry ${group.stories.some(story => !story.viewedByMe) ? 'has-unseen' : ''}`}
       onClick={() => setViewing(group)}>
@@ -740,17 +755,24 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
   const [reportOpen, setReportOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [doubleTapHeartIndex, setDoubleTapHeartIndex] = useState(-1);
+  const [mediaIndex, setMediaIndex] = useState(0);
+  const mediaGalleryRef = React.useRef(null);
   const doubleTapTimer = React.useRef(null);
   const lastTouchTapAt = React.useRef(0);
   const lastTouchTapIndex = React.useRef(-1);
   const lastTouchLikeAt = React.useRef(0);
+  const lastTouchStart = React.useRef(null);
   const mine = post.authorId?._id === user.id || post.authorId?.id === user.id;
   const liked = post.likedByMe ?? post.likes?.some(id => String(id) === user.id);
   const saved = post.savedByMe ?? post.bookmarkedBy?.some(id => String(id) === user.id);
   const intentLabel = POST_INTENT_LABELS[post.intent];
+  const mediaItems = postMediaItems(post);
 
   useEffect(() => setPost(initialPost), [initialPost]);
   useEffect(() => () => window.clearTimeout(doubleTapTimer.current), []);
+  useEffect(() => {
+    setMediaIndex(current => Math.min(current, Math.max(mediaItems.length - 1, 0)));
+  }, [mediaItems.length]);
 
   async function toggleAction(action) {
     setBusy(true);
@@ -772,6 +794,12 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
     doubleTapTimer.current = window.setTimeout(() => setDoubleTapHeartIndex(-1), 700);
   }
 
+  function handleMediaPointerDown(event, index) {
+    if (event.pointerType === 'touch') {
+      lastTouchStart.current = { x: event.clientX, y: event.clientY, index };
+    }
+  }
+
   function isVideoControlTap(event) {
     if (!(event.target instanceof HTMLVideoElement) || !event.target.controls) return false;
     const bounds = event.target.getBoundingClientRect();
@@ -780,6 +808,10 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
 
   function handleMediaPointerUp(event, index) {
     if (event.pointerType !== 'touch' || isVideoControlTap(event)) return;
+    const touchStart = lastTouchStart.current;
+    lastTouchStart.current = null;
+    if (!touchStart || touchStart.index !== index ||
+      Math.abs(event.clientX - touchStart.x) > 12 || Math.abs(event.clientY - touchStart.y) > 12) return;
     const now = Date.now();
     if (lastTouchTapIndex.current === index && now - lastTouchTapAt.current < 350) {
       lastTouchTapAt.current = 0;
@@ -795,6 +827,20 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
   function handleMediaDoubleClick(event, index) {
     if (isVideoControlTap(event) || Date.now() - lastTouchLikeAt.current < 500) return;
     likeFromDoubleTap(event, index);
+  }
+
+  function handleMediaScroll() {
+    const gallery = mediaGalleryRef.current;
+    if (!gallery || !gallery.clientWidth) return;
+    const nextIndex = Math.min(mediaItems.length - 1, Math.round(gallery.scrollLeft / gallery.clientWidth));
+    setMediaIndex(current => current === nextIndex ? current : nextIndex);
+  }
+
+  function goToMedia(index) {
+    const nextIndex = Math.max(0, Math.min(index, mediaItems.length - 1));
+    const gallery = mediaGalleryRef.current;
+    if (gallery) gallery.scrollTo({ left: nextIndex * gallery.clientWidth, behavior: 'smooth' });
+    setMediaIndex(nextIndex);
   }
 
   async function deletePost() {
@@ -836,16 +882,54 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
     </div>
     {intentLabel && <span className={`post-intent post-intent-${post.intent}`}>{intentLabel}</span>}
     {post.text && <p className="post-caption">{post.text}</p>}
-    {!!postMediaItems(post).length && <div className={`post-media-gallery media-count-${Math.min(postMediaItems(post).length, 4)} media-aspect-${post.mediaAspect || 'original'}`}>
-      {postMediaItems(post).slice(0, 4).map((item, index) => <div key={`${item.url}-${index}`} className={`post-media-item media-filter-${post.mediaFilter || 'none'}`}
-        onPointerUp={event => handleMediaPointerUp(event, index)}
-        onDoubleClick={event => handleMediaDoubleClick(event, index)}>
-        {item.mediaType === 'video'
-          ? <video src={mediaUrl(item.url)} controls preload="metadata" />
-          : <img src={mediaUrl(item.url)} alt={post.text ? `Post by ${post.authorId?.name}` : 'Shared photo'} loading="lazy" />}
-        {index === 3 && postMediaItems(post).length > 4 && <span className="media-more-count">+{postMediaItems(post).length - 4}</span>}
-        {doubleTapHeartIndex === index && <span className="double-tap-heart" aria-hidden="true"><Heart size={68} fill="currentColor" /></span>}
-      </div>)}
+    {!!mediaItems.length && <div className="post-media-carousel" role="group" aria-roledescription="carousel" aria-label="Post media">
+      <div
+        ref={mediaGalleryRef}
+        className={`post-media-gallery media-count-${mediaItems.length === 1 ? 1 : 'multiple'} media-aspect-${post.mediaAspect || 'original'}`}
+        onScroll={handleMediaScroll}
+      >
+        {mediaItems.map((item, index) => <div
+          key={`${item.url}-${index}`}
+          className={`post-media-item media-filter-${post.mediaFilter || 'none'}`}
+          role="group"
+          aria-roledescription="slide"
+          aria-label={`${index + 1} of ${mediaItems.length}`}
+          onPointerDown={event => handleMediaPointerDown(event, index)}
+          onPointerUp={event => handleMediaPointerUp(event, index)}
+          onPointerCancel={() => { lastTouchStart.current = null; }}
+          onDoubleClick={event => handleMediaDoubleClick(event, index)}
+        >
+          {item.mediaType === 'video'
+            ? <video src={mediaUrl(item.url)} controls preload="metadata" />
+            : <PostMediaImage src={mediaUrl(item.url)} alt={post.text ? `Post by ${post.authorId?.name}` : 'Shared photo'} />}
+          {doubleTapHeartIndex === index && <span className="double-tap-heart" aria-hidden="true"><Heart size={68} fill="currentColor" /></span>}
+        </div>)}
+      </div>
+      {mediaItems.length > 1 && <>
+        <span className="post-media-count" aria-live="polite">{mediaIndex + 1} / {mediaItems.length}</span>
+        <IconButton
+          label="Previous photo"
+          className="post-media-arrow post-media-arrow-prev"
+          onClick={() => goToMedia(mediaIndex - 1)}
+          disabled={mediaIndex === 0}
+        ><ChevronLeft size={20} /></IconButton>
+        <IconButton
+          label="Next photo"
+          className="post-media-arrow post-media-arrow-next"
+          onClick={() => goToMedia(mediaIndex + 1)}
+          disabled={mediaIndex === mediaItems.length - 1}
+        ><ChevronRight size={20} /></IconButton>
+        <div className="post-media-dots" role="group" aria-label="Choose a photo">
+          {mediaItems.map((item, index) => <button
+            key={`${item.url}-indicator`}
+            type="button"
+            className={index === mediaIndex ? 'active' : ''}
+            aria-label={`Show photo ${index + 1}`}
+            aria-current={index === mediaIndex ? 'true' : undefined}
+            onClick={() => goToMedia(index)}
+          />)}
+        </div>
+      </>}
     </div>}
     <div className="post-actions">
       <button className={liked ? 'is-liked' : ''} onClick={() => toggleAction('like')} disabled={busy}>
@@ -883,7 +967,7 @@ function PostGrid({ posts }) {
         {cover?.mediaType === 'video'
           ? <video src={mediaUrl(cover.url)} muted playsInline preload="metadata" />
           : cover
-            ? <img src={mediaUrl(cover.url)} alt="" loading="lazy" />
+            ? <PostMediaImage src={mediaUrl(cover.url)} alt="" />
             : <span className="post-grid-text">{post.text || 'Shared a post'}</span>}
         {media.length > 1 && <span className="post-grid-media-count"><ImageIcon size={16} /><span>{media.length}</span></span>}
         {cover?.mediaType === 'video' && <span className="post-grid-video-icon"><Video size={18} fill="currentColor" /></span>}
