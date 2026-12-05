@@ -3,7 +3,7 @@ import { Search, UsersRound } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { request } from '../lib/api.js';
 import { useAuth } from '../context/AppContext.jsx';
-import { ErrorState } from '../components/common.jsx';
+import { Avatar } from '../components/common.jsx';
 import { FollowButton } from '../components/RelationshipButtons.jsx';
 import { PostGrid } from '../components/feed/PostGrid.jsx';
 
@@ -56,6 +56,11 @@ export function DiscoverPage() {
     const timer = window.setTimeout(() => search(query), 300);
     return () => window.clearTimeout(timer);
   }, [query, search]);
+
+  useEffect(() => {
+    const nextQuery = searchParams.get('q') || '';
+    setQuery(current => current === nextQuery ? current : nextQuery);
+  }, [searchParams]);
 
   return <div className="content-page">
     <div className="page-intro"><div><p className="eyebrow">FIND YOUR PEOPLE</p><h1>Explore</h1><p>Discover conversations and communities that feel like you.</p></div></div>

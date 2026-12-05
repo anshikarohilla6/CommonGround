@@ -65,14 +65,15 @@ export function Shell({ children }) {
       <Brand />
       {badgeError && <span className="sr-only" role="status">Unread indicators could not be refreshed: {badgeError}</span>}
       <form className="top-search" onSubmit={submitSearch}>
-        <Search size={17} aria-hidden="true" />
         <input
           aria-label="Search people and posts"
           placeholder="Search people, posts, communities"
           value={search}
           onChange={event => setSearch(event.target.value)}
         />
-        <button type="submit" className="sr-only">Search</button>
+        <button type="submit" className="top-search-submit" aria-label="Search">
+          <Search size={17} aria-hidden="true" />
+        </button>
       </form>
       <div className="top-actions">
         <IconButton label="Create a post" onClick={() => navigate('/?compose=1')}><Plus size={20} /></IconButton>

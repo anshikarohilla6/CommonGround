@@ -213,8 +213,10 @@ export function StoryViewer({ group, token, user, onClose, onDeleted, onSeen, on
   const [error, setError] = useState('');
   const [comments, setComments] = useState([]);
   const [commentText, setCommentText] = useState('');
-  const [commentsLoading, setCommentsLoading] = useState(true);
+  const [commentsLoading, setCommentsLoading] = useState(false);
+  const [commentsOpen, setCommentsOpen] = useState(false);
   const [commentBusy, setCommentBusy] = useState(false);
+  const [likeBusy, setLikeBusy] = useState(false);
   const [storyOverrides, setStoryOverrides] = useState({});
   const baseStory = group.stories[index];
   const story = baseStory ? { ...baseStory, ...storyOverrides[baseStory._id] } : null;
@@ -236,6 +238,10 @@ export function StoryViewer({ group, token, user, onClose, onDeleted, onSeen, on
   }, [story?._id, ownStory, onSeen, token]);
 
   useEffect(() => {
+    if (!story || !commentsOpen) {
+      setCommentsLoading(false);
+      return undefined;
+    }
     let active = true;
     setComments([]);
     setCommentsLoading(true);
@@ -249,7 +255,7 @@ export function StoryViewer({ group, token, user, onClose, onDeleted, onSeen, on
       .catch(loadError => { if (active) setError(loadError.message); })
       .finally(() => { if (active) setCommentsLoading(false); });
     return () => { active = false; };
-  }, [story?._id, token, onChanged]);
+  }, [story?._id, token, onChanged, commentsOpen]);
 
   if (!story) return null;
 
@@ -276,11 +282,23 @@ export function StoryViewer({ group, token, user, onClose, onDeleted, onSeen, on
   }
 
   async function toggleLike() {
+    if (likeBusy) return;
+    const likedByMe = Boolean(story.likedByMe);
+    const likeCount = Number(story.likeCount) || 0;
+    setLikeBusy(true);
+    setError('');
+    updateCurrentStory(story._id, {
+      likedByMe: !likedByMe,
+      likeCount: Math.max(0, likeCount + (likedByMe ? -1 : 1))
+    });
     try {
       const result = await request(`/stories/${story._id}/like`, { method: 'POST' }, token);
       updateCurrentStory(story._id, result);
     } catch (likeError) {
+      updateCurrentStory(story._id, { likedByMe, likeCount });
       setError(likeError.message);
+    } finally {
+      setLikeBusy(false);
     }
   }
 
@@ -324,25 +342,32 @@ export function StoryViewer({ group, token, user, onClose, onDeleted, onSeen, on
         <Music2 size={16} /><span>{story.musicTitle || 'Audio'}</span>
         <audio src={mediaUrl(story.musicUrl)} controls preload="none" />
       </div>}
-      <div className="story-engagement">
+      <div className={`story-engagement ${commentsOpen ? 'is-comments-open' : ''}`}>
         <div className="story-engagement-actions">
-          <button type="button" className={story.likedByMe ? 'is-liked' : ''} onClick={toggleLike}>
-            <Heart size={18} fill={story.likedByMe ? 'currentColor' : 'none'} />
-            {story.likeCount || 0}
+          <button type="button" className="story-comments-toggle"
+            aria-controls="story-comments-list" aria-expanded={commentsOpen}
+            onClick={() => setCommentsOpen(open => !open)}>
+            <MessageCircle size={18} />
+            <span>{story.commentCount || 0} {story.commentCount === 1 ? 'comment' : 'comments'}</span>
           </button>
-          <span><MessageCircle size={17} /> {story.commentCount || 0}</span>
         </div>
-        <div className="story-comments" aria-live="polite">
+        {commentsOpen && <div id="story-comments-list" className="story-comments" aria-live="polite">
           {commentsLoading
             ? <div className="story-comment-skeleton"><i /><i /></div>
             : comments.map(comment => <p key={comment._id}><b>{comment.authorId?.name || 'Member'}</b> {comment.body}</p>)}
           {!commentsLoading && !comments.length && <small>Be the first to comment.</small>}
-        </div>
+        </div>}
         <form className="story-comment-form" onSubmit={submitComment}>
           <input value={commentText} onChange={event => setCommentText(event.target.value)}
-            placeholder="Add a comment…" maxLength={500} aria-label="Comment on status" />
+            placeholder="Reply to story…" maxLength={500} aria-label="Comment on status" />
           <button type="submit" disabled={!commentText.trim() || commentBusy} aria-label="Send comment">
             {commentBusy ? <LoaderCircle size={16} className="spin" /> : <Send size={16} />}
+          </button>
+          <button type="button" className={`story-like-button ${story.likedByMe ? 'is-liked' : ''}`}
+            aria-label={story.likedByMe ? 'Unlike story' : 'Like story'}
+            aria-pressed={Boolean(story.likedByMe)} disabled={likeBusy} onClick={toggleLike}>
+            <Heart size={21} fill={story.likedByMe ? 'currentColor' : 'none'} />
+            <span>{story.likeCount || 0}</span>
           </button>
         </form>
       </div>

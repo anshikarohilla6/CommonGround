@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Image as ImageIcon, LoaderCircle, Music2, Send, Video, X } from 'lucide-react';
 import { Avatar, IconButton } from '../common.jsx';
-import { mediaUrl, POST_INTENTS, request } from '../../lib/api.js';
+import { mediaUrl, POST_INTENTS, postMediaItems, request } from '../../lib/api.js';
 import { useAuth, useToast } from '../../context/AppContext.jsx';
 
 export function PostComposer({ onClose, onCreated, communityId = null, initialPost = null }) {
@@ -149,10 +149,14 @@ export function PostComposer({ onClose, onCreated, communityId = null, initialPo
             ['original', 'Original'], ['square', 'Square'], ['portrait', 'Portrait']
           ].map(([value, label]) => <button key={value} type="button" className={mediaAspect === value ? 'selected' : ''}
             aria-pressed={mediaAspect === value} onClick={() => setMediaAspect(value)}>{label}</button>)}</div>
-          <div><b>Look</b>{[
+          <div><b>Filters</b><div className="filter-preset-list" role="group" aria-label="Photo filters">{[
             ['none', 'Natural'], ['warm', 'Warm'], ['mono', 'Mono'], ['bright', 'Bright']
-          ].map(([value, label]) => <button key={value} type="button" className={mediaFilter === value ? 'selected' : ''}
-            aria-pressed={mediaFilter === value} onClick={() => setMediaFilter(value)}>{label}</button>)}</div>
+          ].map(([value, label]) => <button key={value} type="button"
+            className={`filter-preset ${mediaFilter === value ? 'selected' : ''}`}
+            aria-pressed={mediaFilter === value} onClick={() => setMediaFilter(value)}>
+            <span className={`filter-preset-swatch ${value}`} aria-hidden="true" />
+            <span>{label}</span>
+          </button>)}</div></div>
         </div>}
         {(musicPreviewUrl || (initialPost?.musicUrl && !musicRemoved && !musicFile)) && <div className="audio-upload-preview">
           <label htmlFor="post-music-title">Audio title</label>

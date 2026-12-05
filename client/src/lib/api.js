@@ -33,7 +33,21 @@ export async function request(path, options = {}, token) {
 }
 
 export function mediaUrl(url) {
-  return url?.startsWith('/') ? `${API_ORIGIN}${url}` : url;
+  if (typeof url !== 'string' || !url) return '';
+  if (url.startsWith('/')) return `${API_ORIGIN}${url}`;
+
+  try {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1') {
+      const apiOrigin = new URL(API_ORIGIN);
+      parsedUrl.protocol = apiOrigin.protocol;
+      parsedUrl.host = apiOrigin.host;
+      return parsedUrl.href;
+    }
+  } catch {
+    return url;
+  }
+  return url;
 }
 
 export function postMediaItems(post) {

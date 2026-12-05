@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Image as ImageIcon, UsersRound } from 'lucide-react';
 import { Link, Navigate } from 'react-router-dom';
 import { mediaUrl } from '../lib/api.js';
@@ -7,7 +7,11 @@ import { useAuth } from '../context/AppContext.jsx';
 export function PostMediaImage({ src, alt }) {
   const [unavailable, setUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
-  if (unavailable) {
+  useEffect(() => {
+    setUnavailable(false);
+    setLoading(Boolean(src));
+  }, [src]);
+  if (!src || unavailable) {
     return <span className="media-fallback" role="img" aria-label="Image unavailable">
       <ImageIcon size={28} /><small>Image unavailable</small>
     </span>;
