@@ -13,6 +13,18 @@ services:
         generateValue: true
       - key: CLIENT_URL
         value: https://common-ground-web.onrender.com
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
 
   - type: web
     name: common-ground-web
@@ -22,3 +34,5 @@ services:
     envVars:
       - key: VITE_API_URL
         value: https://common-ground-api-y39q.onrender.com/api
+      - key: VITE_GOOGLE_CLIENT_ID
+        sync: false

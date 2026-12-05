@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcryptjs';
 import cors from 'cors';
 import express from 'express';
+import nodemailer from 'nodemailer';
 import { OAuth2Client } from 'google-auth-library';
 import jsonwebtoken from 'jsonwebtoken';
 import mongoose from 'mongoose';
@@ -18,6 +19,15 @@ const PORT = process.env.PORT || 5000;
 const secret = process.env.JWT_SECRET || 'development-only-change-me';
 const googleClient = process.env.GOOGLE_CLIENT_ID
   ? new OAuth2Client(process.env.GOOGLE_CLIENT_ID)
+  : null;
+const smtpPort = Number(process.env.SMTP_PORT);
+const mailTransport = process.env.SMTP_HOST && smtpPort && process.env.SMTP_USER && process.env.SMTP_PASS
+  ? nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: smtpPort,
+    secure: smtpPort === 465,
+    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+  })
   : null;
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const uploadsDir = path.resolve(currentDir, '../uploads');
@@ -101,6 +111,9 @@ async function authenticate(req, res, next) {
     if (!req.user) {
       return res.status(401).json({ message: 'Invalid or expired session' });
     }
+    if (req.user.passwordChangedAt && payload.iat < Math.ceil(req.user.passwordChangedAt.getTime() / 1000)) {
+      return res.status(401).json({ message: 'Your password changed. Please sign in again.' });
+    }
     return next();
   } catch {
     return res.status(401).json({ message: 'Invalid or expired session' });
@@ -134,12 +147,17 @@ app.post('/api/auth/register', async (req, res, next) => {
     if (!name || !username || !email || typeof password !== 'string') {
       return res.status(400).json({ message: 'All fields are required' });
     }
+    if (!/^[a-z0-9_]{3,24}$/.test(username)) {
+      return res.status(400).json({ message: 'Usernames must be 3–24 lowercase letters, numbers, or underscores.' });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ message: 'Enter a valid email address.' });
+    }
     if (password.length < 8) {
       return res.status(400).json({ message: 'Password needs at least 8 characters' });
     }
-    if (await User.exists({ $or: [{ email }, { username }] })) {
-      return res.status(409).json({ message: 'Email or username is already in use' });
-    }
+    if (await User.exists({ email })) return res.status(409).json({ message: 'That email is already in use.' });
+    if (await User.exists({ username })) return res.status(409).json({ message: 'That username is taken. Choose another.' });
     const user = await User.create({
       name,
       username,
@@ -148,6 +166,12 @@ app.post('/api/auth/register', async (req, res, next) => {
     });
     return res.status(201).json({ token: createToken(user), user: cleanUser(user) });
   } catch (error) {
+    if (error?.code === 11000) {
+      const field = Object.keys(error.keyPattern || {})[0];
+      return res.status(409).json({
+        message: field === 'username' ? 'That username is taken. Choose another.' : 'That email is already in use.'
+      });
+    }
     return next(error);
   }
 });
@@ -160,6 +184,83 @@ app.post('/api/auth/login', async (req, res, next) => {
       return res.status(401).json({ message: 'Email or password is incorrect' });
     }
     return res.json({ token: createToken(user), user: cleanUser(user) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post('/api/auth/forgot-password', async (req, res, next) => {
+  try {
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ message: 'Enter a valid email address.' });
+    }
+    if (!mailTransport) {
+      return res.status(503).json({ message: 'Password reset email is not configured on this server.' });
+    }
+
+    const user = await User.findOne({ email, passwordHash: { $ne: '' } });
+    if (!user) {
+      return res.status(202).json({ message: 'If an account matches that email, a reset link is on its way.' });
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    user.passwordResetTokenHash = tokenHash;
+    user.passwordResetExpires = new Date(Date.now() + 30 * 60 * 1000);
+    await user.save();
+
+    const resetUrl = new URL('/reset-password', process.env.CLIENT_URL || 'http://localhost:5173');
+    resetUrl.searchParams.set('token', token);
+    try {
+      await mailTransport.sendMail({
+        from: process.env.SMTP_FROM || process.env.SMTP_USER,
+        to: user.email,
+        subject: 'Reset your Common Ground password',
+        text: `Use this link to reset your password. It expires in 30 minutes:\n\n${resetUrl}`,
+        html: `<p>Use the link below to reset your Common Ground password. It expires in 30 minutes.</p><p><a href="${resetUrl}">Reset password</a></p>`
+      });
+    } catch (mailError) {
+      await User.updateOne(
+        { _id: user._id, passwordResetTokenHash: tokenHash },
+        { $unset: { passwordResetTokenHash: 1, passwordResetExpires: 1 } }
+      );
+      console.error('Password reset email could not be sent:', mailError.message);
+      return res.status(503).json({ message: 'Could not send a reset email. Please try again later.' });
+    }
+    return res.status(202).json({ message: 'If an account matches that email, a reset link is on its way.' });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post('/api/auth/reset-password', async (req, res, next) => {
+  try {
+    const token = typeof req.body.token === 'string' ? req.body.token : '';
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    if (password.length < 8) {
+      return res.status(400).json({ message: 'Password needs at least 8 characters.' });
+    }
+    if (!/^[a-f0-9]{64}$/i.test(token)) {
+      return res.status(400).json({ message: 'This reset link is invalid or expired.' });
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const newPasswordHash = await bcrypt.hash(password, 12);
+    const user = await User.findOneAndUpdate(
+      { passwordResetTokenHash: tokenHash, passwordResetExpires: { $gt: new Date() } },
+      {
+        $set: {
+          passwordHash: newPasswordHash,
+          passwordChangedAt: new Date(),
+          passwordResetTokenHash: null,
+          passwordResetExpires: null
+        }
+      },
+      { new: true }
+    );
+    if (!user) return res.status(400).json({ message: 'This reset link is invalid or expired.' });
+    return res.json({ message: 'Password updated. You can now sign in.' });
   } catch (error) {
     return next(error);
   }
@@ -355,6 +456,7 @@ app.get('/api/posts/:id', authenticate, async (req, res, next) => {
 app.post('/api/posts', authenticate, async (req, res, next) => {
   try {
     const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+    const intent = typeof req.body.intent === 'string' ? req.body.intent : '';
     const mediaUrl = req.body.mediaUrl || '';
     const mediaType = req.body.mediaType || '';
     const communityId = req.body.communityId || null;
@@ -362,6 +464,9 @@ app.post('/api/posts', authenticate, async (req, res, next) => {
       return res.status(400).json({ message: 'Add a caption or choose a photo/video.' });
     }
     if (text.length > 2200) return res.status(400).json({ message: 'Captions are limited to 2,200 characters.' });
+    if (intent && !['question', 'celebration', 'support', 'sharing'].includes(intent)) {
+      return res.status(400).json({ message: 'Choose a valid post context.' });
+    }
     if (mediaUrl && (!validMediaUrl(mediaUrl) || !['image', 'video'].includes(mediaType))) {
       return res.status(400).json({ message: 'Upload a supported photo or video before posting.' });
     }
@@ -371,6 +476,7 @@ app.post('/api/posts', authenticate, async (req, res, next) => {
     const post = await Post.create({
       authorId: req.user._id,
       text,
+      intent,
       mediaUrl,
       mediaType,
       communityId,

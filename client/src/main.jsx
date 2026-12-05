@@ -16,6 +16,18 @@ import './styles.css';
 const API = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 const API_ORIGIN = new URL(API).origin;
 const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
+const POST_INTENTS = [
+  { value: 'question', label: 'Question' },
+  { value: 'celebration', label: 'Celebration' },
+  { value: 'support', label: 'Looking for support' },
+  { value: 'sharing', label: 'Just sharing' }
+];
+const POST_INTENT_LABELS = Object.fromEntries(POST_INTENTS.map(intent => [intent.value, intent.label]));
+const CONVERSATION_PROMPTS = [
+  'What is something good from your week?',
+  'What are you curious about lately?',
+  'Anything you would like a hand with?'
+];
 const AuthContext = createContext(null);
 const ToastContext = createContext(() => {});
 
@@ -63,6 +75,13 @@ function IconButton({ label, className = '', children, ...props }) {
   </button>;
 }
 
+function Brand({ className = '' }) {
+  return <Link to="/" className={`brand ${className}`} aria-label="Common Ground home">
+    <span className="brand-mark" aria-hidden="true"><UsersRound size={19} strokeWidth={2.2} /></span>
+    <span className="brand-name">Common Ground</span>
+  </Link>;
+}
+
 function Shell({ children }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -88,9 +107,7 @@ function Shell({ children }) {
 
   return <div className="app-shell">
     <header className="topbar">
-      <Link to="/" className="brand" aria-label="Common Ground home">
-        <span className="brand-mark">cg</span><span>common<span className="brand-light">ground</span></span>
-      </Link>
+      <Brand />
       <form className="top-search" onSubmit={submitSearch}>
         <Search size={17} aria-hidden="true" />
         <input
@@ -119,7 +136,7 @@ function Shell({ children }) {
 
     <div className="app-frame">
       <aside className="sidebar">
-        <div className="sidebar-label">YOUR SPACE</div>
+        <div className="sidebar-label">Menu</div>
         <nav className="side-nav" aria-label="Main navigation">
           {links.map(({ to, label, icon: Icon }) => {
             const active = to === '/' ? location.pathname === '/' : location.pathname.startsWith(to);
@@ -145,7 +162,6 @@ function Shell({ children }) {
       <main className="main-content">{children}</main>
       <aside className="right-rail">
         <SuggestedPeople />
-        <div className="footer-note">A calmer corner of the internet.<br />Make room for good things.</div>
       </aside>
     </div>
     <nav className="mobile-nav" aria-label="Mobile navigation">
@@ -289,7 +305,7 @@ function FeedPage() {
 
   return <div className="feed-column">
     <div className="page-intro">
-      <div><p className="eyebrow">YOUR COMMUNITY</p><h1>Your feed</h1><p>Good conversations start with showing up.</p></div>
+      <div><h1>Your feed</h1></div>
       <button className="primary-button compose-top" onClick={() => setComposerOpen(true)}><Plus size={18} /> Create</button>
     </div>
     <section className="composer-prompt">
@@ -331,6 +347,7 @@ function PostComposer({ onClose, onCreated, communityId = null }) {
   const { token, user } = useAuth();
   const toast = useToast();
   const [caption, setCaption] = useState('');
+  const [intent, setIntent] = useState('');
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState('');
   const [busy, setBusy] = useState(false);
@@ -387,6 +404,7 @@ function PostComposer({ onClose, onCreated, communityId = null }) {
         method: 'POST',
         body: {
           text: caption.trim(),
+          intent,
           mediaUrl: media?.url || '',
           mediaType: media?.mediaType || '',
           communityId
@@ -408,6 +426,15 @@ function PostComposer({ onClose, onCreated, communityId = null }) {
         <div className="composer-author"><Avatar user={user} /><div><b>{user.name}</b><span>{communityId ? 'Posting to this community' : 'Sharing with everyone'}</span></div></div>
         <textarea className="caption-input" value={caption} onChange={event => setCaption(event.target.value)}
           placeholder="What would you like to share?" maxLength={2200} autoFocus />
+        <div className="post-intent-picker" role="group" aria-label="Add context to your post">
+          <span>Post context</span>
+          {POST_INTENTS.map(option => <button key={option.value} type="button"
+            className={intent === option.value ? 'selected' : ''}
+            aria-pressed={intent === option.value}
+            onClick={() => setIntent(current => current === option.value ? '' : option.value)}>
+            {option.label}
+          </button>)}
+        </div>
         {previewUrl && <div className="upload-preview">
           {video ? <video src={previewUrl} controls /> : <img src={previewUrl} alt="Selected post preview" />}
           <IconButton label="Remove selected media" className="remove-preview" onClick={() => setFile(null)} type="button"><X size={18} /></IconButton>
@@ -446,6 +473,7 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
   const mine = post.authorId?._id === user.id || post.authorId?.id === user.id;
   const liked = post.likedByMe ?? post.likes?.some(id => String(id) === user.id);
   const saved = post.savedByMe ?? post.bookmarkedBy?.some(id => String(id) === user.id);
+  const intentLabel = POST_INTENT_LABELS[post.intent];
 
   useEffect(() => setPost(initialPost), [initialPost]);
 
@@ -512,6 +540,7 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
         </div>}
       </div>
     </div>
+    {intentLabel && <span className={`post-intent post-intent-${post.intent}`}>{intentLabel}</span>}
     {editing
       ? <form className="edit-caption" onSubmit={saveCaption}>
         <textarea value={caption} onChange={event => setCaption(event.target.value)} maxLength={2200} aria-label="Edit caption" />
@@ -874,7 +903,7 @@ function MessagesPage() {
   return <div className={`messages-page ${conversationId ? 'has-selected' : ''}`}>
     <aside className="conversation-sidebar">
       <div className="conversation-sidebar-heading">
-        <div><p className="eyebrow">YOUR PRIVATE SPACE</p><h1>Messages</h1></div>
+        <div><h1>Messages</h1></div>
         <IconButton label="Start a new message" onClick={() => setNewMessageOpen(!newMessageOpen)}><Plus size={19} /></IconButton>
       </div>
       {newMessageOpen && <NewConversationPicker onSelect={startConversation} onClose={() => setNewMessageOpen(false)} />}
@@ -899,7 +928,7 @@ function MessagesPage() {
     <section className="conversation-stage">
       {conversationId
         ? <ChatPanel key={conversationId} conversationId={conversationId} onBack={() => navigate('/messages')} />
-        : <div className="messages-welcome"><span><MessageSquare size={27} /></span><h2>Your conversations, all in one place</h2><p>Choose someone from your list or start a new message.</p><button className="primary-button" onClick={() => setNewMessageOpen(true)}><Plus size={17} /> New message</button></div>}
+        : <div className="messages-welcome"><span><MessageSquare size={27} /></span><h2>Select a conversation</h2><p>Choose a conversation or start a new message.</p><button className="primary-button" onClick={() => setNewMessageOpen(true)}><Plus size={17} /> New message</button></div>}
     </section>
   </div>;
 }
@@ -956,6 +985,7 @@ function ChatPanel({ conversationId, onBack }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const messageEnd = React.useRef(null);
+  const composerRef = React.useRef(null);
 
   useEffect(() => {
     let active = true;
@@ -1006,6 +1036,8 @@ function ChatPanel({ conversationId, onBack }) {
   }
 
   const other = conversation?.participants.find(participant => participant._id !== user.id);
+  const lastOwnMessageId = messages.slice().reverse()
+    .find(message => message.senderId?._id === user.id)?._id;
   return <div className="chat-panel">
     <header className="chat-header">
       <button className="chat-back" onClick={onBack} aria-label="Back to messages"><ArrowLeft size={19} /></button>
@@ -1015,19 +1047,40 @@ function ChatPanel({ conversationId, onBack }) {
     </header>
     <div className="chat-messages" aria-live="polite">
       {loading && !messages.length && <p className="muted small-copy">Loading messages…</p>}
-      {!loading && !messages.length && <div className="chat-empty"><span><MessageCircle size={24} /></span><b>Say hello to {other?.name || 'your new connection'}</b><p>This is the start of your conversation.</p></div>}
+      {!loading && !messages.length && <div className="chat-empty">
+        <span><MessageCircle size={24} /></span>
+        <b>Start a conversation</b>
+        <p>Pick a prompt or write your own message.</p>
+        <div className="conversation-prompts">
+          {CONVERSATION_PROMPTS.map(prompt => <button key={prompt} type="button" onClick={() => {
+            setText(prompt);
+            composerRef.current?.focus();
+          }}>{prompt}</button>)}
+        </div>
+      </div>}
       {messages.map(message => {
         const mine = message.senderId?._id === user.id;
+        const seen = mine && message._id === lastOwnMessageId &&
+          message.readBy?.some(readerId => String(readerId?._id || readerId) !== user.id);
         return <div key={message._id} className={`message-row ${mine ? 'mine' : ''}`}>
           {!mine && <Avatar user={message.senderId} size="tiny" />}
-          <div className="message-bubble"><p>{message.text}</p><small>{timeAgo(message.createdAt)}</small></div>
+          <div className="message-bubble"><p>{message.text}</p><small>{timeAgo(message.createdAt)}
+            {mine && message._id === lastOwnMessageId ? ` · ${seen ? 'Seen' : 'Sent'}` : ''}
+          </small></div>
         </div>;
       })}
       <div ref={messageEnd} />
     </div>
     {error && <p className="form-error chat-error">{error}</p>}
     <form className="chat-compose" onSubmit={send}>
-      <textarea value={text} onChange={event => setText(event.target.value)} placeholder="Write a message…" aria-label="Write a message" rows={1} maxLength={2000} />
+      <textarea ref={composerRef} value={text} onChange={event => setText(event.target.value)}
+        onKeyDown={event => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }}
+        placeholder="Write a message…" aria-label="Write a message" rows={1} maxLength={2000} />
       <button className="primary-button" type="submit" disabled={busy || !text.trim()} aria-label="Send message">
         {busy ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}
       </button>
@@ -1387,16 +1440,11 @@ function AuthPage({ mode }) {
   }
 
   return <div className="auth-page">
-    <div className="auth-brand-panel"><Link to="/" className="brand auth-brand"><span className="brand-mark">cg</span><span>common<span className="brand-light">ground</span></span></Link>
-      <div className="auth-brand-message"><span className="auth-spark">✳</span><p className="eyebrow">A PLACE TO FEEL AT HOME</p><h1>More connection.<br /><em>Less noise.</em></h1><p>Small circles, good conversations, and room to be yourself.</p></div>
-      <span className="auth-footer">A little more human, one post at a time.</span>
-    </div>
+    <div className="auth-brand-panel"><Brand className="auth-brand" /></div>
     <main className="auth-form-side">
-      <Link to="/" className="mobile-auth-brand brand"><span className="brand-mark">cg</span><span>common<span className="brand-light">ground</span></span></Link>
+      <Brand className="mobile-auth-brand" />
       <form className="auth-form" onSubmit={submit}>
-        <p className="eyebrow">{mode === 'register' ? 'YOUR PEOPLE ARE HERE' : 'GOOD TO HAVE YOU BACK'}</p>
-        <h2>{mode === 'register' ? 'Create your account' : 'Welcome back'}</h2>
-        <p className="auth-subtitle">{mode === 'register' ? 'A thoughtful corner of the internet is just around the corner.' : 'Come back to the people and conversations you care about.'}</p>
+        <h2>{mode === 'register' ? 'Create an account' : 'Welcome back'}</h2>
         <div className="auth-google">
           {GOOGLE_CLIENT_ID
             ? <GoogleLogin
@@ -1412,18 +1460,87 @@ function AuthPage({ mode }) {
               <span className="google-mark">G</span>Continue with Google
             </button>}
         </div>
-        {!GOOGLE_CLIENT_ID && <p className="google-setup-note">Add a Google OAuth client ID to enable Google sign-in.</p>}
+        {!GOOGLE_CLIENT_ID && <p className="google-setup-note">Google sign-in is not configured.</p>}
         <div className="auth-divider"><span>or continue with email</span></div>
         {mode === 'register' && <>
           <label className="field-label">Your name<input value={name} onChange={event => setName(event.target.value)} required autoComplete="name" placeholder="How should we call you?" /></label>
-          <label className="field-label">Username<input value={username} onChange={event => setUsername(event.target.value)} required autoComplete="username" minLength={3} maxLength={24} pattern="[A-Za-z0-9_]+" placeholder="Choose a username" /><small>3–24 letters, numbers, or underscores</small></label>
+          <label className="field-label">Username<input value={username} onChange={event => setUsername(event.target.value.toLowerCase())} required autoComplete="username" minLength={3} maxLength={24} pattern="[a-z0-9_]+" placeholder="Choose a username" /><small>3–24 lowercase letters, numbers, or underscores</small></label>
         </>}
         <label className="field-label">Email address<input type="email" value={email} onChange={event => setEmail(event.target.value)} required autoComplete="email" placeholder="you@example.com" /></label>
         <label className="field-label">Password<input type="password" value={password} onChange={event => setPassword(event.target.value)} required autoComplete={mode === 'register' ? 'new-password' : 'current-password'} minLength={8} placeholder="At least 8 characters" /></label>
+        {mode === 'login' && <div className="auth-forgot"><Link to="/forgot-password">Forgot password?</Link></div>}
         {error && <p className="form-error">{error}</p>}
         <button className="primary-button auth-submit" disabled={busy}>{busy ? <><LoaderCircle size={17} className="spin" /> Please wait…</> : mode === 'register' ? 'Create account' : 'Log in'}</button>
         <p className="auth-switch">{mode === 'register' ? 'Already part of the community?' : 'New to Common Ground?'} <Link to={mode === 'register' ? '/login' : '/register'}>{mode === 'register' ? 'Log in' : 'Create an account'}</Link></p>
       </form>
+    </main>
+  </div>;
+}
+
+function AccountRecoveryPage({ mode }) {
+  const [searchParams] = useSearchParams();
+  const resetToken = searchParams.get('token') || '';
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [complete, setComplete] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const isReset = mode === 'reset';
+
+  async function submit(event) {
+    event.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      if (isReset) {
+        if (password !== confirmPassword) throw new Error('Passwords do not match.');
+        await request('/auth/reset-password', {
+          method: 'POST',
+          body: { token: resetToken, password }
+        });
+      } else {
+        await request('/auth/forgot-password', {
+          method: 'POST',
+          body: { email }
+        });
+      }
+      setComplete(true);
+    } catch (submitError) {
+      setError(submitError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="auth-page">
+    <div className="auth-brand-panel"><Brand className="auth-brand" /></div>
+    <main className="auth-form-side">
+      <Brand className="mobile-auth-brand" />
+      {complete
+        ? <section className="auth-form recovery-result">
+          <h2>{isReset ? 'Password updated' : 'Check your email'}</h2>
+          <p>{isReset ? 'You can now sign in with your new password.' : 'If an account matches that email, a reset link is on its way.'}</p>
+          <Link className="primary-button auth-submit" to="/login">Back to login</Link>
+        </section>
+        : <form className="auth-form" onSubmit={submit}>
+          <h2>{isReset ? 'Set a new password' : 'Reset your password'}</h2>
+          {isReset
+            ? !/^[a-f0-9]{64}$/i.test(resetToken)
+              ? <div className="recovery-result"><p className="form-error">This reset link is invalid or expired.</p><Link to="/forgot-password">Request another link</Link></div>
+              : <>
+                <label className="field-label">New password<input type="password" value={password} onChange={event => setPassword(event.target.value)} required minLength={8} autoComplete="new-password" placeholder="At least 8 characters" /></label>
+                <label className="field-label">Confirm password<input type="password" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} required minLength={8} autoComplete="new-password" placeholder="Enter your new password again" /></label>
+                {error && <p className="form-error">{error}</p>}
+                <button className="primary-button auth-submit" disabled={busy}>{busy ? 'Saving…' : 'Update password'}</button>
+              </>
+            : <>
+              <label className="field-label">Email address<input type="email" value={email} onChange={event => setEmail(event.target.value)} required autoComplete="email" placeholder="you@example.com" /></label>
+              {error && <p className="form-error">{error}</p>}
+              <button className="primary-button auth-submit" disabled={busy}>{busy ? 'Sending…' : 'Send reset link'}</button>
+            </>}
+          <p className="auth-switch"><Link to="/login">Back to login</Link></p>
+        </form>}
     </main>
   </div>;
 }
@@ -1477,6 +1594,8 @@ function App() {
     <Routes>
       <Route path="/login" element={user ? <Navigate to="/" replace /> : <AuthPage mode="login" />} />
       <Route path="/register" element={user ? <Navigate to="/" replace /> : <AuthPage mode="register" />} />
+      <Route path="/forgot-password" element={user ? <Navigate to="/" replace /> : <AccountRecoveryPage mode="forgot" />} />
+      <Route path="/reset-password" element={user ? <Navigate to="/" replace /> : <AccountRecoveryPage mode="reset" />} />
       <Route path="/" element={<Protected><Shell><FeedPage /></Shell></Protected>} />
       <Route path="/posts/:id" element={<Protected><Shell><PostDetailPage /></Shell></Protected>} />
       <Route path="/discover" element={<Protected><Shell><DiscoverPage /></Shell></Protected>} />
@@ -1498,7 +1617,7 @@ function App() {
 }
 
 function NotFoundPage() {
-  return <div className="not-found"><span className="brand-mark">cg</span><p className="eyebrow">A WRONG TURN, THAT’S ALL</p><h1>This page isn’t here.</h1><p>Let’s get you back to the good conversations.</p><Link className="primary-button" to="/">Go to your feed</Link></div>;
+  return <div className="not-found"><Brand /><h1>Page not found</h1><Link className="primary-button" to="/">Go to your feed</Link></div>;
 }
 
 const app = <BrowserRouter><App /></BrowserRouter>;
