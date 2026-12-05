@@ -158,7 +158,9 @@ function Shell({ children }) {
         <IconButton label={`Messages${unreadMessages ? `, ${unreadMessages} unread` : ''}`} className="badge-button" onClick={() => navigate('/messages')}>
           <MessageSquare size={20} />{unreadMessages > 0 && <span className="nav-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>}
         </IconButton>
-        <IconButton label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} className="badge-button" onClick={() => navigate('/notifications')}>
+        <IconButton label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`}
+          className={`badge-button ${location.pathname.startsWith('/notifications') ? 'active' : ''}`}
+          onClick={() => navigate('/notifications')}>
           <Bell size={20} />{unreadNotifications > 0 && <span className="nav-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
         </IconButton>
         <button className="profile-menu-trigger" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen}>
@@ -189,9 +191,6 @@ function Shell({ children }) {
             <Shield size={20} /><span>Moderation</span>
           </Link>}
         </nav>
-        <button className="sidebar-create" onClick={() => navigate('/?compose=1')}>
-          <Plus size={19} /><span>Create post</span>
-        </button>
         <div className="sidebar-bottom">
           <Link className="sidebar-user" to={`/u/${user.username}`}>
             <Avatar user={user} />
@@ -206,7 +205,7 @@ function Shell({ children }) {
       </aside>
     </div>
     <nav className="mobile-nav" aria-label="Mobile navigation">
-      {links.filter(link => link.to !== '/saved').map(({ to, label, icon: Icon, count = 0 }) =>
+      {links.filter(link => link.to !== '/saved' && link.to !== '/notifications').map(({ to, label, icon: Icon, count = 0 }) =>
         <Link key={to} to={to} aria-label={label} className={location.pathname === to ? 'active' : ''}>
           <span className="nav-icon-wrap"><Icon size={22} />{count > 0 && <span className="nav-badge">{count > 99 ? '99+' : count}</span>}</span>
         </Link>)}
@@ -305,7 +304,7 @@ function MessageProfileButton({ person }) {
 }
 
 function FeedPage() {
-  const { token, user } = useAuth();
+  const { token } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const [posts, setPosts] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -350,16 +349,7 @@ function FeedPage() {
   }
 
   return <div className="feed-column">
-    <div className="page-intro">
-      <div><h1>Your feed</h1></div>
-      <button className="primary-button compose-top" onClick={() => setComposerOpen(true)}><Plus size={18} /> Create</button>
-    </div>
     <StoryTray />
-    <section className="composer-prompt">
-      <Avatar user={user} />
-      <button className="composer-open" onClick={() => setComposerOpen(true)}>Share a thought, photo or video...</button>
-      <button className="composer-media-shortcut" onClick={() => setComposerOpen(true)} aria-label="Add a photo or video"><ImageIcon size={19} /></button>
-    </section>
     <div className="feed-tabs" role="tablist" aria-label="Choose feed">
       <button role="tab" aria-selected={feed === 'for-you'} className={feed === 'for-you' ? 'selected' : ''}
         onClick={() => setFeed('for-you')}>For you</button>
@@ -749,12 +739,18 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
   const [editing, setEditing] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [doubleTapHeartIndex, setDoubleTapHeartIndex] = useState(-1);
+  const doubleTapTimer = React.useRef(null);
+  const lastTouchTapAt = React.useRef(0);
+  const lastTouchTapIndex = React.useRef(-1);
+  const lastTouchLikeAt = React.useRef(0);
   const mine = post.authorId?._id === user.id || post.authorId?.id === user.id;
   const liked = post.likedByMe ?? post.likes?.some(id => String(id) === user.id);
   const saved = post.savedByMe ?? post.bookmarkedBy?.some(id => String(id) === user.id);
   const intentLabel = POST_INTENT_LABELS[post.intent];
 
   useEffect(() => setPost(initialPost), [initialPost]);
+  useEffect(() => () => window.clearTimeout(doubleTapTimer.current), []);
 
   async function toggleAction(action) {
     setBusy(true);
@@ -767,6 +763,33 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  function likeFromDoubleTap(event, index) {
+    if (event.target instanceof Element && event.target.closest('video')) return;
+    if (!liked && !busy) toggleAction('like');
+    setDoubleTapHeartIndex(index);
+    window.clearTimeout(doubleTapTimer.current);
+    doubleTapTimer.current = window.setTimeout(() => setDoubleTapHeartIndex(-1), 700);
+  }
+
+  function handleMediaPointerUp(event, index) {
+    if (event.pointerType !== 'touch' || (event.target instanceof Element && event.target.closest('video'))) return;
+    const now = Date.now();
+    if (lastTouchTapIndex.current === index && now - lastTouchTapAt.current < 350) {
+      lastTouchTapAt.current = 0;
+      lastTouchTapIndex.current = -1;
+      lastTouchLikeAt.current = now;
+      likeFromDoubleTap(event, index);
+    } else {
+      lastTouchTapAt.current = now;
+      lastTouchTapIndex.current = index;
+    }
+  }
+
+  function handleMediaDoubleClick(event, index) {
+    if (Date.now() - lastTouchLikeAt.current < 500) return;
+    likeFromDoubleTap(event, index);
   }
 
   async function deletePost() {
@@ -809,11 +832,14 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
     {intentLabel && <span className={`post-intent post-intent-${post.intent}`}>{intentLabel}</span>}
     {post.text && <p className="post-caption">{post.text}</p>}
     {!!postMediaItems(post).length && <div className={`post-media-gallery media-count-${Math.min(postMediaItems(post).length, 4)} media-aspect-${post.mediaAspect || 'original'}`}>
-      {postMediaItems(post).slice(0, 4).map((item, index) => <div key={`${item.url}-${index}`} className={`post-media-item media-filter-${post.mediaFilter || 'none'}`}>
+      {postMediaItems(post).slice(0, 4).map((item, index) => <div key={`${item.url}-${index}`} className={`post-media-item media-filter-${post.mediaFilter || 'none'}`}
+        onPointerUp={event => handleMediaPointerUp(event, index)}
+        onDoubleClick={event => handleMediaDoubleClick(event, index)}>
         {item.mediaType === 'video'
           ? <video src={mediaUrl(item.url)} controls preload="metadata" />
           : <img src={mediaUrl(item.url)} alt={post.text ? `Post by ${post.authorId?.name}` : 'Shared photo'} loading="lazy" />}
         {index === 3 && postMediaItems(post).length > 4 && <span className="media-more-count">+{postMediaItems(post).length - 4}</span>}
+        {doubleTapHeartIndex === index && <span className="double-tap-heart" aria-hidden="true"><Heart size={68} fill="currentColor" /></span>}
       </div>)}
     </div>}
     <div className="post-actions">
@@ -836,6 +862,33 @@ function PostCard({ post: initialPost, onChanged, showCommunity = true }) {
       if (onChanged) onChanged(updated);
     }} />}
   </article>;
+}
+
+function PostGrid({ posts }) {
+  return <div className="post-grid">
+    {posts.map(post => {
+      const media = postMediaItems(post);
+      const cover = media[0];
+      return <Link
+        key={post._id}
+        to={`/posts/${post._id}`}
+        className="post-grid-item"
+        aria-label={`Open post by ${post.authorId?.name || 'Common Ground member'}`}
+      >
+        {cover?.mediaType === 'video'
+          ? <video src={mediaUrl(cover.url)} muted playsInline preload="metadata" />
+          : cover
+            ? <img src={mediaUrl(cover.url)} alt="" loading="lazy" />
+            : <span className="post-grid-text">{post.text || 'Shared a post'}</span>}
+        {media.length > 1 && <span className="post-grid-media-count"><ImageIcon size={16} /><span>{media.length}</span></span>}
+        {cover?.mediaType === 'video' && <span className="post-grid-video-icon"><Video size={18} fill="currentColor" /></span>}
+        <span className="post-grid-overlay">
+          <span><Heart size={17} fill="currentColor" />{post.likes?.length || 0}</span>
+          <span><MessageCircle size={17} fill="currentColor" />{post.commentCount || 0}</span>
+        </span>
+      </Link>;
+    })}
+  </div>;
 }
 
 function timeAgo(value) {
@@ -1052,7 +1105,7 @@ function DiscoverPage() {
       {!users.length && <div className="empty-card"><h2>No people found</h2><p>Try a different name or username.</p></div>}
     </div>}
     {!loading && tab === 'posts' && <div className="feed-column">
-      {posts.map(post => <PostCard key={post._id} post={post} />)}
+      {posts.length > 0 && <PostGrid posts={posts} />}
       {!posts.length && <div className="empty-card"><h2>No posts found</h2><p>Try another search to find a conversation.</p></div>}
     </div>}
     {!loading && tab === 'communities' && <div className="community-grid search-community-grid">
@@ -1084,11 +1137,6 @@ function ProfilePage() {
 
   if (error) return <ErrorState message={error} />;
   if (!profile) return <FeedSkeleton />;
-
-  function updatePost(updated, deletedId) {
-    if (deletedId) setPosts(current => current.filter(post => post._id !== deletedId));
-    else if (updated) setPosts(current => current.map(post => post._id === updated._id ? updated : post));
-  }
 
   return <div className="profile-page">
     <section className="profile-cover">
@@ -1124,7 +1172,7 @@ function ProfilePage() {
         <p>Follow this member to see their posts and statuses.</p>
       </div>}
       {profile.isContentVisible !== false && !posts.length && <div className="empty-card"><h2>No posts yet</h2><p>When {profile.isSelf ? 'you share something' : `${profile.name} shares something`}, it will show up here.</p></div>}
-      {profile.isContentVisible !== false && posts.map(post => <PostCard key={post._id} post={post} onChanged={updatePost} />)}
+      {profile.isContentVisible !== false && posts.length > 0 && <PostGrid posts={posts} />}
     </div>}
     {tab === 'about' && <div className="about-card"><p className="eyebrow">ABOUT {profile.name.split(' ')[0].toUpperCase()}</p><h2>A little more about this person</h2><p>{profile.bio || 'No bio added yet.'}</p><div className="interest-tags">{(profile.interests || []).map(interest => <span key={interest}>{interest}</span>)}</div></div>}
     {reportOpen && <ReportDialog targetType="user" targetId={profile._id} onClose={() => setReportOpen(false)} />}
@@ -1809,15 +1857,15 @@ function NotificationsPage() {
     } catch (markError) {
       toast(markError.message, 'error');
     }
-    async function markRead(item) {
-      if (item.readAt) return;
-      try {
-        await request(`/notifications/${item._id}/read`, { method: 'POST' }, token);
-        setNotifications(current => current.map(notification =>
-          notification._id === item._id ? { ...notification, readAt: new Date().toISOString() } : notification));
-      } catch (markError) {
-        toast(markError.message, 'error');
-      }
+  }
+  async function markRead(item) {
+    if (item.readAt) return;
+    try {
+      await request(`/notifications/${item._id}/read`, { method: 'POST' }, token);
+      setNotifications(current => current.map(notification =>
+        notification._id === item._id ? { ...notification, readAt: new Date().toISOString() } : notification));
+    } catch (markError) {
+      toast(markError.message, 'error');
     }
   }
   const unread = notifications.some(item => !item.readAt);
