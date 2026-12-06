@@ -191,6 +191,7 @@ export function ChatPanel({ conversationId, onBack }) {
   const { socket, connected, connectionError, presence } = useRealtime();
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [remoteTyping, setRemoteTyping] = useState({});
   const [text, setText] = useState('');
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState('');
@@ -202,6 +203,7 @@ export function ChatPanel({ conversationId, onBack }) {
   const messagesRef = React.useRef([]);
   const composerRef = React.useRef(null);
   const typingTimer = React.useRef(null);
+  const typingTimers = React.useRef(new Map());
   const typingActive = React.useRef(false);
   const lastTypingSent = React.useRef(0);
   messagesRef.current = messages;
@@ -216,6 +218,12 @@ export function ChatPanel({ conversationId, onBack }) {
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
+  useEffect(() => () => {
+    typingTimers.current.forEach(timer => window.clearTimeout(timer));
+    typingTimers.current.clear();
+    window.clearTimeout(typingTimer.current);
+  }, []);
+
   useEffect(() => {
     let active = true;
     async function loadMessages() {
@@ -225,6 +233,17 @@ export function ChatPanel({ conversationId, onBack }) {
         const result = await request(`/conversations/${conversationId}/messages${cursor}`, {}, token);
         if (active) {
           setConversation(result.conversation);
+          const serverTyping = Object.fromEntries((result.conversation.typingUsers || [])
+            .filter(item => new Date(item.expiresAt).getTime() > Date.now())
+            .map(item => [String(item.userId?._id || item.userId), new Date(item.expiresAt).getTime()]));
+          setRemoteTyping(current => ({ ...serverTyping, ...current }));
+          Object.entries(serverTyping).forEach(([typingUserId, expiresAt]) => {
+            if (typingTimers.current.has(typingUserId)) return;
+            typingTimers.current.set(typingUserId, window.setTimeout(() => {
+              typingTimers.current.delete(typingUserId);
+              setRemoteTyping(current => ({ ...current, [typingUserId]: 0 }));
+            }, Math.max(0, expiresAt - Date.now())));
+          });
           setMessages(current => {
             const merged = mergeMessages(current, result.messages);
             if (result.lastOwnMessageId && merged.some(message => message._id === result.lastOwnMessageId)) {
@@ -271,16 +290,20 @@ export function ChatPanel({ conversationId, onBack }) {
     };
     const handleTyping = update => {
       if (update?.conversationId !== conversationId || !update.userId) return;
-      setConversation(current => {
-        if (!current) return current;
-        const typingUsers = (current.typingUsers || []).filter(item =>
-          String(item.userId?._id || item.userId) !== update.userId);
-        if (update.typing) typingUsers.push({
-          userId: { _id: update.userId },
-          expiresAt: new Date(Date.now() + 4000)
-        });
-        return { ...current, typingUsers };
-      });
+      const typingUserId = String(update.userId);
+      window.clearTimeout(typingTimers.current.get(typingUserId));
+      setRemoteTyping(current => ({
+        ...current,
+        [typingUserId]: update.typing ? Date.now() + 5000 : 0
+      }));
+      if (update.typing) {
+        typingTimers.current.set(typingUserId, window.setTimeout(() => {
+          typingTimers.current.delete(typingUserId);
+          setRemoteTyping(current => ({ ...current, [typingUserId]: 0 }));
+        }, 5000));
+      } else {
+        typingTimers.current.delete(typingUserId);
+      }
     };
     const handleRead = update => {
       if (update?.conversationId !== conversationId || !update.readerId || update.readerId === user.id) return;
@@ -312,7 +335,6 @@ export function ChatPanel({ conversationId, onBack }) {
   }, [messages[messages.length - 1]?._id]);
 
   function setTypingState(typing) {
-    if (socket?.connected) socket.emit('typing:update', { conversationId, typing });
     request(`/conversations/${conversationId}/typing`, {
       method: 'PUT',
       body: { typing }
@@ -391,9 +413,8 @@ export function ChatPanel({ conversationId, onBack }) {
   const isOnline = otherPresence?.isOnline ?? other?.isOnline;
   const lastActiveAt = otherPresence?.lastActiveAt || other?.lastActiveAt;
   const presenceLabel = getPresenceLabel(isOnline, lastActiveAt, other?.username);
-  const otherTyping = conversation?.typingUsers?.some(item =>
-    String(item.userId?._id || item.userId) !== user.id &&
-    new Date(item.expiresAt).getTime() > Date.now());
+  const otherTyping = Object.entries(remoteTyping).some(([userId, expiresAt]) =>
+    userId !== user.id && expiresAt > Date.now());
   const lastOwnMessageId = messages.slice().reverse()
     .find(message => message.senderId?._id === user.id)?._id;
   return <div className="chat-panel">

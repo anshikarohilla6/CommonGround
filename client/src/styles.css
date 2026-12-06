@@ -108,7 +108,7 @@ h1, h2, h3 { font-family: Manrope, 'DM Sans', sans-serif; letter-spacing: -.035e
 .footer-note { padding: 18px 11px; color: #aaaab1; font-size: 10px; line-height: 1.7; }
 .mobile-nav { display: none; }
 
-.messages-page { display: grid; grid-template-columns: minmax(215px,.82fr) minmax(0,1.18fr); height: calc(100vh - 132px); min-height: 520px; overflow: hidden; background: white; border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 5px 22px rgba(35,38,47,.035); }
+.messages-page { display: grid; grid-template-columns: minmax(210px,.72fr) minmax(0,1.28fr); height: calc(100vh - 132px); min-height: min(520px,calc(100vh - 132px)); overflow: hidden; background: white; border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 5px 22px rgba(35,38,47,.035); }
 .conversation-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); }
 .conversation-sidebar-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 19px 15px 13px; }
 .conversation-sidebar-heading .eyebrow { margin-bottom: 4px; font-size: 8px; }
@@ -149,7 +149,7 @@ h1, h2, h3 { font-family: Manrope, 'DM Sans', sans-serif; letter-spacing: -.035e
 .messages-welcome h2 { margin: 0 0 7px; font-size: 16px; }
 .messages-welcome p { max-width: 270px; margin: 0 0 17px; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .chat-panel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
-.chat-header { display: flex; align-items: center; gap: 9px; min-height: 62px; padding: 9px 13px; border-bottom: 1px solid var(--line); }
+.chat-header { display: flex; flex: 0 0 auto; align-items: center; gap: 9px; min-height: 62px; padding: 9px 13px; border-bottom: 1px solid var(--line); }
 .chat-header > span:not(.chat-avatar) { display: grid; flex: 1; gap: 3px; min-width: 0; }
 .chat-header b { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .chat-header small { color: var(--muted); font-size: 9px; }
@@ -173,7 +173,7 @@ h1, h2, h3 { font-family: Manrope, 'DM Sans', sans-serif; letter-spacing: -.035e
 .chat-empty b { font-size: 12px; }
 .chat-empty p { margin: 5px 0 0; color: var(--muted); font-size: 10px; }
 .chat-error { padding: 0 12px; margin: 3px 0; font-size: 10px; }
-.chat-compose { display: flex; align-items: flex-end; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+.chat-compose { display: flex; flex: 0 0 auto; align-items: flex-end; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
 .chat-compose textarea { flex: 1; min-width: 0; max-height: 100px; padding: 10px 11px; resize: vertical; color: var(--ink); background: #f7f7f8; border: 1px solid transparent; border-radius: 11px; outline: 0; font-size: 11px; }
 .chat-compose textarea:focus { background: white; border-color: #f1bec8; }
 .chat-compose .primary-button { width: 38px; height: 38px; padding: 0; border-radius: 11px; }
@@ -538,13 +538,15 @@ h1, h2, h3 { font-family: Manrope, 'DM Sans', sans-serif; letter-spacing: -.035e
   .app-frame { display: block; width: min(620px,calc(100% - 26px)); }
   .sidebar, .right-rail { display: none; }
   .main-content { min-height: calc(100vh - 61px); padding: 22px 0 88px; }
-  .messages-page { grid-template-columns: 1fr; height: calc(100vh - 160px); min-height: 430px; }
+  .messages-page { grid-template-columns: minmax(0,1fr); height: calc(100vh - 160px); min-height: min(430px,calc(100vh - 160px)); }
   .conversation-sidebar { border-right: 0; }
   .conversation-stage { display: none; }
   .messages-page.has-selected .conversation-sidebar { display: none; }
   .messages-page.has-selected .conversation-stage { display: flex; }
   .chat-back { display: grid; }
   .chat-profile-link { display: none; }
+  .chat-header { min-height: 58px; }
+  .chat-messages { overscroll-behavior: contain; }
   .conversation-list-item { padding: 13px; }
   .mobile-nav { position: fixed; z-index: 30; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: space-around; height: 62px; padding: 0 14px env(safe-area-inset-bottom); background: #ffffffed; border-top: 1px solid var(--line); backdrop-filter: blur(18px); }
   .mobile-nav > a { display: grid; place-items: center; width: 42px; height: 42px; color: #84858d; border-radius: 13px; }
@@ -576,6 +578,12 @@ h1, h2, h3 { font-family: Manrope, 'DM Sans', sans-serif; letter-spacing: -.035e
   .auth-form-side { min-height: 100vh; display: block; padding: 24px 22px; }
   .mobile-auth-brand { display: inline-flex; margin-bottom: 55px; }
   .auth-form { width: min(420px,100%); margin: 0 auto; }
+}
+@supports (height: 100dvh) {
+  .messages-page { height: calc(100dvh - 132px); min-height: min(520px,calc(100dvh - 132px)); }
+  @media (max-width: 760px) {
+    .messages-page { height: calc(100dvh - 160px); min-height: min(430px,calc(100dvh - 160px)); }
+  }
 }
 @media (max-width: 420px) {
   .topbar { padding: 0 10px; }
@@ -786,7 +794,7 @@ body { font-size: 16px; }
   .top-search { min-width: 0; height: 40px; padding: 0 11px; }
   .top-search input { min-width: 0; font-size: 14px; }
   .page-intro p:not(.eyebrow) { font-size: 13px; }
-  .messages-page { height: min(720px, calc(100dvh - 145px)); min-height: 360px; }
+  .messages-page { height: calc(100dvh - 160px); min-height: min(360px,calc(100dvh - 160px)); }
   .auth-form-side { padding: 24px 22px; }
   .mobile-auth-brand { margin-bottom: 42px; }
 }

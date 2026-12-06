@@ -1858,6 +1858,14 @@ app.put('/api/conversations/:id/typing', authenticate, async (req, res, next) =>
       });
     }
     await conversation.save();
+    const typingUpdate = {
+      conversationId: String(conversation._id),
+      userId: String(req.user._id),
+      typing: req.body.typing
+    };
+    conversation.participants.forEach(participantId => {
+      io.to(userRoom(participantId)).emit('typing:update', typingUpdate);
+    });
     return res.json({ success: true });
   } catch (error) {
     return next(error);
