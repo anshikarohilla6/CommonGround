@@ -135,6 +135,7 @@ const reportSchema = new Schema({
 const conversationSchema = new Schema({
   participants: [{ type: Schema.Types.ObjectId, ref: 'User', required: true }],
   participantKey: { type: String, required: true, unique: true },
+  hiddenFor: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   lastMessageText: { type: String, default: '' },
   lastMessageAt: { type: Date, default: Date.now },
   typingUsers: [{
@@ -148,7 +149,12 @@ const messageSchema = new Schema({
   senderId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   text: { type: String, trim: true, maxlength: 2000, default: '' },
   mediaUrl: { type: String, default: '' },
-  mediaType: { type: String, enum: ['image', 'video', ''], default: '' },
+  mediaType: { type: String, enum: ['image', 'video', 'audio', ''], default: '' },
+  editedAt: { type: Date, default: null },
+  reactions: [{
+    userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    emoji: { type: String, required: true }
+  }],
   replyTo: { type: Schema.Types.ObjectId, ref: 'Message', default: null },
   readBy: [{ type: Schema.Types.ObjectId, ref: 'User' }]
 }, { timestamps: true });

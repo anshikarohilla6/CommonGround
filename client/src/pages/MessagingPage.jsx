@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ArrowLeft, Check, CheckCheck, Image as ImageIcon, LoaderCircle,
-  MessageCircle, MessageSquare, Plus, Reply, Search, Send, Video, X
+  ArrowLeft, Check, CheckCheck, Image as ImageIcon, LoaderCircle, Mic,
+  MessageCircle, MessageSquare, Pencil, Plus, Reply, Search, Send, SmilePlus, Trash2, X
 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { CONVERSATION_PROMPTS, mediaUrl, request, timeAgo } from '../lib/api.js';
@@ -93,6 +93,31 @@ export function MessagesPage() {
     return () => socket.off('messages:new', handleMessage);
   }, [socket, conversations, conversationId, token, user.id]);
 
+  useEffect(() => {
+    if (!socket) return undefined;
+    const handleConversationsDeleted = payload => {
+      const deletedIds = payload?.conversationIds || [];
+      if (!deletedIds.length) return;
+      setConversations(current => current.filter(item => !deletedIds.includes(item._id)));
+      if (deletedIds.includes(conversationId)) navigate('/messages');
+    };
+    const refreshConversations = () => {
+      request('/conversations', {}, token)
+        .then(result => setConversations(result.conversations))
+        .catch(loadError => setError(loadError.message));
+    };
+    socket.on('conversations:deleted', handleConversationsDeleted);
+    socket.on('conversations:restored', refreshConversations);
+    socket.on('messages:deleted', refreshConversations);
+    socket.on('messages:update', refreshConversations);
+    return () => {
+      socket.off('conversations:deleted', handleConversationsDeleted);
+      socket.off('conversations:restored', refreshConversations);
+      socket.off('messages:deleted', refreshConversations);
+      socket.off('messages:update', refreshConversations);
+    };
+  }, [socket, conversationId, navigate, token]);
+
   async function startConversation(person) {
     try {
       const result = await request('/conversations', {
@@ -103,6 +128,17 @@ export function MessagesPage() {
       navigate(`/messages/${result.conversation._id}`);
     } catch (startError) {
       setError(startError.message);
+    }
+  }
+
+  async function deleteConversation(id) {
+    if (!window.confirm('Delete this conversation from your inbox?')) return;
+    try {
+      await request(`/conversations/${id}`, { method: 'DELETE' }, token);
+      setConversations(current => current.filter(item => item._id !== id));
+      navigate('/messages');
+    } catch (deleteError) {
+      setError(deleteError.message);
     }
   }
 
@@ -137,7 +173,8 @@ export function MessagesPage() {
     </aside>
     <section className="conversation-stage">
       {conversationId
-        ? <ChatPanel key={conversationId} conversationId={conversationId} onBack={() => navigate('/messages')} />
+        ? <ChatPanel key={conversationId} conversationId={conversationId} onBack={() => navigate('/messages')}
+          onDelete={() => deleteConversation(conversationId)} />
         : <div className="messages-welcome"><span><MessageSquare size={27} /></span><h2>Select a conversation</h2><p>Choose a conversation or start a new message.</p><button className="primary-button" onClick={() => setNewMessageOpen(true)}><Plus size={17} /> New message</button></div>}
     </section>
   </div>;
@@ -186,7 +223,7 @@ export function NewConversationPicker({ onSelect, onClose }) {
   </div>;
 }
 
-export function ChatPanel({ conversationId, onBack }) {
+export function ChatPanel({ conversationId, onBack, onDelete }) {
   const { token, user } = useAuth();
   const { socket, connected, connectionError, presence } = useRealtime();
   const [conversation, setConversation] = useState(null);
@@ -194,8 +231,12 @@ export function ChatPanel({ conversationId, onBack }) {
   const [remoteTyping, setRemoteTyping] = useState({});
   const [text, setText] = useState('');
   const [file, setFile] = useState(null);
+  const [recording, setRecording] = useState(false);
   const [previewUrl, setPreviewUrl] = useState('');
   const [replyTo, setReplyTo] = useState(null);
+  const [editingId, setEditingId] = useState('');
+  const [editText, setEditText] = useState('');
+  const [reactingTo, setReactingTo] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -203,6 +244,8 @@ export function ChatPanel({ conversationId, onBack }) {
   const messagesRef = React.useRef([]);
   const composerRef = React.useRef(null);
   const typingTimer = React.useRef(null);
+  const voiceRecorder = React.useRef(null);
+  const voiceStream = React.useRef(null);
   const typingTimers = React.useRef(new Map());
   const typingActive = React.useRef(false);
   const lastTypingSent = React.useRef(0);
@@ -222,6 +265,12 @@ export function ChatPanel({ conversationId, onBack }) {
     typingTimers.current.forEach(timer => window.clearTimeout(timer));
     typingTimers.current.clear();
     window.clearTimeout(typingTimer.current);
+    const recorder = voiceRecorder.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.onstop = null;
+      recorder.stop();
+    }
+    voiceStream.current?.getTracks().forEach(track => track.stop());
   }, []);
 
   useEffect(() => {
@@ -288,6 +337,14 @@ export function ChatPanel({ conversationId, onBack }) {
       const senderId = String(payload.message.senderId?._id || payload.message.senderId);
       if (senderId !== user.id) socket.emit('messages:read', conversationId);
     };
+    const handleMessageUpdate = payload => {
+      if (payload?.conversationId !== conversationId || !payload.message) return;
+      setMessages(current => mergeMessages(current, [payload.message]));
+    };
+    const handleMessageDelete = payload => {
+      if (payload?.conversationId !== conversationId || !payload.messageId) return;
+      setMessages(current => current.filter(message => message._id !== payload.messageId));
+    };
     const handleTyping = update => {
       if (update?.conversationId !== conversationId || !update.userId) return;
       const typingUserId = String(update.userId);
@@ -318,12 +375,16 @@ export function ChatPanel({ conversationId, onBack }) {
 
     socket.on('connect', joinConversation);
     socket.on('messages:new', handleMessage);
+    socket.on('messages:update', handleMessageUpdate);
+    socket.on('messages:deleted', handleMessageDelete);
     socket.on('typing:update', handleTyping);
     socket.on('messages:read', handleRead);
     if (socket.connected) joinConversation();
     return () => {
       socket.off('connect', joinConversation);
       socket.off('messages:new', handleMessage);
+      socket.off('messages:update', handleMessageUpdate);
+      socket.off('messages:deleted', handleMessageDelete);
       socket.off('typing:update', handleTyping);
       socket.off('messages:read', handleRead);
       socket.emit('typing:update', { conversationId, typing: false });
@@ -371,14 +432,71 @@ export function ChatPanel({ conversationId, onBack }) {
     if (!selected) return;
     const image = selected.type.startsWith('image/');
     const video = selected.type.startsWith('video/');
-    if ((!image && !video) || (image && selected.size > 12 * 1024 * 1024) ||
-      (video && selected.size > 50 * 1024 * 1024)) {
+    const audio = selected.type.startsWith('audio/');
+    if ((!image && !video && !audio) || (image && selected.size > 12 * 1024 * 1024) ||
+      ((video || audio) && selected.size > 50 * 1024 * 1024)) {
       setError(image ? 'Photos must be 12 MB or smaller.' :
-        video ? 'Videos must be 50 MB or smaller.' : 'Choose a supported image or video.');
+        video ? 'Videos must be 50 MB or smaller.' :
+          audio ? 'Voice messages must be 50 MB or smaller.' : 'Choose a supported image, video or audio file.');
       return;
     }
     setError('');
     setFile(selected);
+  }
+
+  async function startVoiceRecording() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setError('Voice recording is not supported by this browser.');
+      return;
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      voiceStream.current = stream;
+      const formats = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4'];
+      const mimeType = formats.find(format => MediaRecorder.isTypeSupported(format));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      const chunks = [];
+      recorder.ondataavailable = event => {
+        if (event.data.size) chunks.push(event.data);
+      };
+      recorder.onerror = event => {
+        setError(event.error?.message || 'Voice recording failed.');
+        stream.getTracks().forEach(track => track.stop());
+        setRecording(false);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach(track => track.stop());
+        voiceStream.current = null;
+        const type = recorder.mimeType || 'audio/webm';
+        const extension = type.includes('ogg') ? 'ogg' : type.includes('mp4') ? 'm4a' : 'webm';
+        const voiceMessage = new File([new Blob(chunks, { type })], `voice-message.${extension}`, { type });
+        if (voiceMessage.size > 50 * 1024 * 1024) {
+          setError('Voice messages must be 50 MB or smaller.');
+        } else if (voiceMessage.size) {
+          setFile(voiceMessage);
+          setError('');
+        }
+        setRecording(false);
+        voiceRecorder.current = null;
+      };
+      voiceRecorder.current = recorder;
+      recorder.start();
+      setError('');
+      setRecording(true);
+    } catch (recordError) {
+      stream?.getTracks().forEach(track => track.stop());
+      voiceStream.current = null;
+      setError(recordError.message || 'Allow microphone access to record a voice message.');
+    }
+  }
+
+  function toggleVoiceRecording() {
+    if (recording) {
+      voiceRecorder.current?.stop();
+      return;
+    }
+    startVoiceRecording();
   }
 
   async function send(event) {
@@ -408,6 +526,53 @@ export function ChatPanel({ conversationId, onBack }) {
     }
   }
 
+  async function saveEdit(event, message) {
+    event.preventDefault();
+    const value = editText.trim();
+    if (value === message.text || (!value && !message.mediaUrl)) {
+      setEditingId('');
+      return;
+    }
+    try {
+      const result = await request(`/conversations/${conversationId}/messages/${message._id}`, {
+        method: 'PATCH',
+        body: { text: value }
+      }, token);
+      setMessages(current => mergeMessages(current, [result.message]));
+      setEditingId('');
+      setError('');
+    } catch (editError) {
+      setError(editError.message);
+    }
+  }
+
+  async function deleteMessage(message) {
+    if (!window.confirm('Delete this message?')) return;
+    try {
+      await request(`/conversations/${conversationId}/messages/${message._id}`, {
+        method: 'DELETE'
+      }, token);
+      setMessages(current => current.filter(item => item._id !== message._id));
+      setError('');
+    } catch (deleteError) {
+      setError(deleteError.message);
+    }
+  }
+
+  async function reactToMessage(message, emoji) {
+    try {
+      const result = await request(`/conversations/${conversationId}/messages/${message._id}/reactions`, {
+        method: 'POST',
+        body: { emoji }
+      }, token);
+      setMessages(current => mergeMessages(current, [result.message]));
+      setReactingTo('');
+      setError('');
+    } catch (reactionError) {
+      setError(reactionError.message);
+    }
+  }
+
   const other = conversation?.participants.find(participant => participant._id !== user.id);
   const otherPresence = other && presence[other._id];
   const isOnline = otherPresence?.isOnline ?? other?.isOnline;
@@ -425,6 +590,7 @@ export function ChatPanel({ conversationId, onBack }) {
         ? <span className="typing-indicator">Typing<span>…</span></span>
         : other ? <span className={isOnline ? 'presence-active' : ''}>{presenceLabel}</span> : 'Private conversation'}</small></span>
       {other && <Link className="chat-profile-link" to={`/u/${other.username}`}>View profile</Link>}
+      <IconButton label="Delete conversation" onClick={onDelete}><Trash2 size={17} /></IconButton>
     </header>
     {connectionError && <p className="chat-live-status" role="status">Live updates are reconnecting. Messages will continue refreshing automatically.</p>}
     <div className="chat-messages" aria-live="polite">
@@ -446,24 +612,54 @@ export function ChatPanel({ conversationId, onBack }) {
         const mine = message.senderId?._id === user.id;
         const seen = mine && message._id === lastOwnMessageId &&
           message.readBy?.some(readerId => String(readerId?._id || readerId) !== user.id);
+        const reactions = (message.reactions || []).reduce((groups, reaction) => {
+          groups[reaction.emoji] = [...(groups[reaction.emoji] || []), reaction];
+          return groups;
+        }, {});
         return <div id={`message-${message._id}`} key={message._id} className={`message-row ${mine ? 'mine' : ''}`}>
           {!mine && <Avatar user={message.senderId} size="tiny" />}
           <div className="message-bubble">
             {message.replyTo && <button className="message-reply-preview" onClick={() =>
               document.getElementById(`message-${message.replyTo._id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })}>
               <b>Replying to {message.replyTo.senderId?.name || 'a message'}</b>
-              <span>{message.replyTo.text || (message.replyTo.mediaType === 'video' ? 'Video' : 'Photo')}</span>
+              <span>{message.replyTo.text || (message.replyTo.mediaType === 'video' ? 'Video' :
+                message.replyTo.mediaType === 'audio' ? 'Voice message' : 'Photo')}</span>
             </button>}
             {message.mediaUrl && <div className="message-media">
-              {message.mediaType === 'video'
-                ? <video src={mediaUrl(message.mediaUrl)} controls preload="metadata" />
-                : <img src={mediaUrl(message.mediaUrl)} alt="Message attachment" loading="lazy" />}
+              {message.mediaType === 'audio'
+                ? <audio src={mediaUrl(message.mediaUrl)} controls preload="metadata" aria-label="Voice message" />
+                : message.mediaType === 'video'
+                  ? <video src={mediaUrl(message.mediaUrl)} controls preload="metadata" />
+                  : <img src={mediaUrl(message.mediaUrl)} alt="Message attachment" loading="lazy" />}
             </div>}
-            {message.text && <p>{message.text}</p>}
-            <div className="message-meta"><small>{timeAgo(message.createdAt)}</small>
+            {editingId === message._id
+              ? <form className="message-edit-form" onSubmit={event => saveEdit(event, message)}>
+                <textarea value={editText} onChange={event => setEditText(event.target.value)} maxLength={2000}
+                  aria-label="Edit message" autoFocus />
+                <button type="submit">Save</button>
+                <button type="button" onClick={() => setEditingId('')}>Cancel</button>
+              </form>
+              : message.text && <p>{message.text}</p>}
+            {Object.entries(reactions).length > 0 && <div className="message-reactions">
+              {Object.entries(reactions).map(([emoji, items]) => <button key={emoji}
+                className={items.some(item => String(item.userId?._id || item.userId) === user.id) ? 'reacted' : ''}
+                onClick={() => reactToMessage(message, emoji)} aria-label={`${emoji} reaction, ${items.length} total`}>
+                {emoji} {items.length}
+              </button>)}
+            </div>}
+            {reactingTo === message._id && <div className="message-reaction-picker">
+              {['👍', '❤️', '😂', '😮', '😢', '🙏'].map(emoji => <button key={emoji}
+                onClick={() => reactToMessage(message, emoji)} aria-label={`React ${emoji}`}>{emoji}</button>)}
+            </div>}
+            <div className="message-meta"><small>{timeAgo(message.createdAt)}{message.editedAt ? ' · edited' : ''}</small>
               {mine && message._id === lastOwnMessageId && <span className={`message-read-state ${seen ? 'seen' : ''}`}>
                 {seen ? <CheckCheck size={13} /> : <Check size={13} />}{seen ? 'Seen' : 'Sent'}
               </span>}
+              <button onClick={() => setReactingTo(reactingTo === message._id ? '' : message._id)}
+                aria-label="Add reaction"><SmilePlus size={14} /></button>
+              {mine && <button onClick={() => { setEditingId(message._id); setEditText(message.text || ''); }}
+                aria-label="Edit message"><Pencil size={14} /></button>}
+              {mine && <button onClick={() => deleteMessage(message)} aria-label="Delete message"><Trash2 size={14} /></button>}
               <button onClick={() => { setReplyTo(message); composerRef.current?.focus(); }}
               aria-label="Reply to message"><Reply size={14} /></button></div>
           </div>
@@ -473,17 +669,25 @@ export function ChatPanel({ conversationId, onBack }) {
     </div>
     {error && <p className="form-error chat-error">{error}</p>}
     {replyTo && <div className="chat-replying-to">
-      <span><b>Replying to {replyTo.senderId?.name || 'message'}</b><small>{replyTo.text || (replyTo.mediaType === 'video' ? 'Video' : 'Photo')}</small></span>
+      <span><b>Replying to {replyTo.senderId?.name || 'message'}</b><small>{replyTo.text || (
+        replyTo.mediaType === 'video' ? 'Video' : replyTo.mediaType === 'audio' ? 'Voice message' : 'Photo')}</small></span>
       <IconButton label="Cancel reply" onClick={() => setReplyTo(null)}><X size={16} /></IconButton>
     </div>}
     {previewUrl && <div className="chat-attachment-preview">
-      {file.type.startsWith('video/') ? <video src={previewUrl} controls /> : <img src={previewUrl} alt="Message attachment preview" />}
+    {file.type.startsWith('audio/') ? <audio src={previewUrl} controls /> :
+      file.type.startsWith('video/') ? <video src={previewUrl} controls /> :
+        <img src={previewUrl} alt="Message attachment preview" />}
       <IconButton label="Remove attachment" onClick={() => setFile(null)}><X size={16} /></IconButton>
     </div>}
     <form className="chat-compose" onSubmit={send}>
-      <label className="chat-attach-button" aria-label="Attach a photo or video" title="Attach a photo or video">
-        <ImageIcon size={19} /><input type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime" onChange={chooseFile} />
+    <label className="chat-attach-button" aria-label="Attach a photo, video or audio" title="Attach a photo, video or audio">
+      <ImageIcon size={19} /><input type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,audio/*" onChange={chooseFile} />
       </label>
+    <button className={`chat-record-button ${recording ? 'recording' : ''}`} type="button"
+      onClick={toggleVoiceRecording} aria-label={recording ? 'Stop voice recording' : 'Record voice message'}
+      title={recording ? 'Stop recording' : 'Record a voice message'}>
+      {recording ? <X size={18} /> : <Mic size={18} />}
+    </button>
       <textarea ref={composerRef} value={text} onChange={event => updateText(event.target.value)}
         onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey) {

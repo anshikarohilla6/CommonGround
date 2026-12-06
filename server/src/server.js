@@ -64,7 +64,9 @@ const audioTypes = new Map([
   ['audio/wav', '.wav'],
   ['audio/x-wav', '.wav'],
   ['audio/ogg', '.ogg'],
-  ['audio/webm', '.webm']
+  ['audio/webm', '.webm'],
+  ['audio/webm;codecs=opus', '.webm'],
+  ['audio/ogg;codecs=opus', '.ogg']
 ]);
 const mediaTypes = new Map([...imageTypes, ...videoTypes]);
 const fileTypes = new Map([...mediaTypes, ...audioTypes]);
@@ -125,7 +127,7 @@ const uploadStoryMedia = multer({
     callback(null, true);
   }
 }).fields([{ name: 'media', maxCount: 1 }, { name: 'music', maxCount: 1 }]);
-const uploadMessageMedia = createUpload(mediaTypes, 50 * 1024 * 1024, 'Choose a supported image or video file.').single('media');
+const uploadMessageMedia = createUpload(fileTypes, 50 * 1024 * 1024, 'Choose a supported image, video or audio file.').single('media');
 
 app.use(cors({ origin: clientOrigin }));
 app.use(express.json({ limit: '1mb' }));
@@ -245,7 +247,13 @@ async function authenticate(req, res, next) {
 }
 
 async function conversationPeers(userId) {
-  const participantIds = await Conversation.distinct('participants', { participants: userId });
+  const viewer = await User.findById(userId).select('blocked');
+  if (!viewer) return [];
+  const hiddenIds = await hiddenUserIds(viewer);
+  const participantIds = await Conversation.distinct('participants', {
+    participants: { $all: [userId], $nin: hiddenIds },
+    hiddenFor: { $ne: userId }
+  });
   return participantIds.map(String).filter(participantId => participantId !== userId);
 }
 
@@ -286,7 +294,12 @@ io.on('connection', socket => {
   socket.join(userRoom(userId));
 
   async function loadPresence() {
-    const conversationIds = await Conversation.find({ participants: userId }).distinct('_id');
+    const viewer = await User.findById(userId).select('blocked');
+    const hiddenIds = viewer ? await hiddenUserIds(viewer) : [];
+    const conversationIds = await Conversation.find({
+      participants: { $all: [userId], $nin: hiddenIds },
+      hiddenFor: { $ne: userId }
+    }).distinct('_id');
     await Promise.all(conversationIds.map(id => socket.join(conversationRoom(id))));
     const peers = await conversationPeers(userId);
     const users = await User.find({ _id: { $in: peers } }).select('lastActiveAt').lean();
@@ -302,11 +315,20 @@ io.on('connection', socket => {
   socket.on('conversation:join', async (conversationId, acknowledge) => {
     if (!mongoose.isValidObjectId(conversationId)) return;
     try {
-      const isParticipant = await Conversation.exists({
+      const conversation = await Conversation.findOne({
         _id: conversationId,
-        participants: userId
-      });
-      if (isParticipant) {
+        participants: userId,
+        hiddenFor: { $ne: userId }
+      }).select('participants');
+      const peerId = conversation?.participants.find(id => String(id) !== userId);
+      const [viewer, peer] = peerId ? await Promise.all([
+        User.findById(userId).select('blocked'),
+        User.findById(peerId).select('blocked')
+      ]) : [null, null];
+      const blocked = !viewer || !peer ||
+        viewer.blocked.some(id => String(id) === String(peerId)) ||
+        peer.blocked.some(id => String(id) === userId);
+      if (conversation && !blocked) {
         await socket.join(conversationRoom(conversationId));
         if (typeof acknowledge === 'function') acknowledge();
       }
@@ -358,7 +380,10 @@ io.on('connection', socket => {
       disconnectTimers.delete(userId);
       const lastActiveAt = new Date();
       try {
-        const conversationIds = await Conversation.find({ participants: userId }).distinct('_id');
+        const conversationIds = await Conversation.find({
+          participants: userId,
+          hiddenFor: { $ne: userId }
+        }).distinct('_id');
         await Promise.all([
           User.updateOne({ _id: userId }, { $set: { lastActiveAt } }),
           Conversation.updateMany(
@@ -396,13 +421,21 @@ function notify(recipientId, actorId, type, entityId) {
 
 function validMediaUrl(url) {
   return typeof url === 'string' &&
-    (/^\/uploads\/[a-f0-9-]+\.(jpg|png|webp|gif|mp4|webm|mov)$/i.test(url) ||
+    (/^\/uploads\/[a-f0-9-]+\.(jpg|png|webp|gif|mp4|webm|mov|mp3|m4a|aac|wav|ogg)$/i.test(url) ||
       /^\/api\/media\/[a-f0-9]{24}$/i.test(url));
 }
 
 function canViewUserContent(viewer, author) {
-  return String(viewer._id) === String(author._id) || !author.isPrivate ||
-    viewer.following.some(id => String(id) === String(author._id));
+  const sameUser = String(viewer._id) === String(author._id);
+  const viewerBlockedAuthor = viewer.blocked?.some(id => String(id) === String(author._id));
+  const authorBlockedViewer = author.blocked?.some(id => String(id) === String(viewer._id));
+  return sameUser || (!viewerBlockedAuthor && !authorBlockedViewer && (!author.isPrivate ||
+    viewer.following.some(id => String(id) === String(author._id))));
+}
+
+async function hiddenUserIds(viewer) {
+  const blockingViewer = await User.find({ blocked: viewer._id }).distinct('_id');
+  return [...viewer.blocked, ...blockingViewer];
 }
 
 function canViewStory(viewer, story) {
@@ -755,7 +788,9 @@ app.get('/api/posts', authenticate, async (req, res, next) => {
   try {
     const page = Math.max(0, Number.parseInt(req.query.page, 10) || 0);
     const memberships = await Community.find({ 'members.userId': req.user._id }).select('_id').lean();
+    const hiddenIds = await hiddenUserIds(req.user);
     const visibleAuthors = await User.find({
+      _id: { $nin: hiddenIds },
       $or: [
         { isPrivate: false },
         { _id: req.user._id },
@@ -769,7 +804,7 @@ app.get('/api/posts', authenticate, async (req, res, next) => {
     const query = { $or: visible };
     query.authorId = { $in: visibleAuthors };
     if (req.query.feed === 'following') {
-      query.authorId = { $in: req.user.following };
+      query.authorId = { $in: req.user.following, $nin: hiddenIds };
     }
     if (req.query.authorId && mongoose.isValidObjectId(req.query.authorId)) {
       const authorIsVisible = visibleAuthors.some(id => String(id) === String(req.query.authorId));
@@ -784,7 +819,7 @@ app.get('/api/posts', authenticate, async (req, res, next) => {
     const posts = await postQuery
       .skip(page * 20)
       .limit(21)
-      .populate('authorId', 'name username avatarUrl')
+      .populate('authorId', 'name username avatarUrl blocked')
       .populate('communityId', 'slug name')
       .lean();
     const hasMore = posts.length > 20;
@@ -811,7 +846,9 @@ app.get('/api/posts', authenticate, async (req, res, next) => {
 
 app.get('/api/posts/saved', authenticate, async (req, res, next) => {
   try {
+    const hiddenIds = await hiddenUserIds(req.user);
     const visibleAuthors = await User.find({
+      _id: { $nin: hiddenIds },
       $or: [
         { isPrivate: false },
         { _id: req.user._id },
@@ -831,7 +868,7 @@ app.get('/api/posts/saved', authenticate, async (req, res, next) => {
 app.get('/api/posts/:id', authenticate, async (req, res, next) => {
   try {
     const post = await Post.findById(req.params.id)
-      .populate('authorId', 'name username avatarUrl isPrivate')
+      .populate('authorId', 'name username avatarUrl isPrivate blocked')
       .populate('communityId', 'slug name');
     if (!post) return res.status(404).json({ message: 'Post not found.' });
     if (!canViewUserContent(req.user, post.authorId)) {
@@ -1086,7 +1123,7 @@ app.get('/api/posts/:id/comments', authenticate, async (req, res, next) => {
   try {
     const post = await Post.findById(req.params.id).select('_id visibility communityId authorId');
     if (!post) return res.status(404).json({ message: 'Post not found.' });
-    const author = await User.findById(post.authorId).select('_id isPrivate');
+    const author = await User.findById(post.authorId).select('_id isPrivate blocked');
     if (!author || !canViewUserContent(req.user, author)) {
       return res.status(403).json({ message: 'Follow this private account to view its comments.' });
     }
@@ -1112,7 +1149,7 @@ app.post('/api/posts/:id/comments', authenticate, async (req, res, next) => {
     if (body.length > 1000) return res.status(400).json({ message: 'Comments are limited to 1,000 characters.' });
     const post = await Post.findById(req.params.id);
     if (!post) return res.status(404).json({ message: 'Post not found.' });
-    const author = await User.findById(post.authorId).select('_id isPrivate');
+    const author = await User.findById(post.authorId).select('_id isPrivate blocked');
     if (!author || !canViewUserContent(req.user, author)) {
       return res.status(403).json({ message: 'Follow this private account to comment.' });
     }
@@ -1139,7 +1176,7 @@ app.post('/api/posts/:id/:action', authenticate, async (req, res, next) => {
   try {
     const post = await Post.findById(req.params.id);
     if (!post) return res.status(404).json({ message: 'Post not found.' });
-    const author = await User.findById(post.authorId).select('_id isPrivate');
+    const author = await User.findById(post.authorId).select('_id isPrivate blocked');
     if (!author || !canViewUserContent(req.user, author)) {
       return res.status(403).json({ message: 'Follow this private account to interact with the post.' });
     }
@@ -1196,13 +1233,14 @@ app.get('/api/users/search', authenticate, async (req, res, next) => {
   try {
     const term = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const escaped = term.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const hiddenIds = await hiddenUserIds(req.user);
     const users = await User.find(term ? {
       $or: [
         { nameLower: { $regex: `^${escaped}` } },
         { username: { $regex: `^${escaped}` } }
       ],
-      _id: { $ne: req.user._id }
-    } : { _id: { $ne: req.user._id } })
+      _id: { $nin: [req.user._id, ...hiddenIds] }
+    } : { _id: { $nin: [req.user._id, ...hiddenIds] } })
       .sort(term ? { nameLower: 1, username: 1 } : { createdAt: -1 })
       .limit(24)
       .lean();
@@ -1225,10 +1263,23 @@ app.get('/api/users/search', authenticate, async (req, res, next) => {
   }
 });
 
+app.get('/api/users/blocked', authenticate, (req, res) => {
+  return res.json({
+    users: req.user.blocked.map(_id => ({ _id, isBlocked: true }))
+  });
+});
+
 app.get('/api/users/:username', authenticate, async (req, res, next) => {
   try {
     const user = await User.findOne({ username: req.params.username.toLowerCase() });
     if (!user) return res.status(404).json({ message: 'User not found.' });
+    const blockedByViewer = req.user.blocked.some(id => String(id) === String(user._id));
+    if (blockedByViewer) {
+      return res.json({ user: { _id: user._id, isBlocked: true, isSelf: false }, posts: [] });
+    }
+    if (user.blocked.some(id => String(id) === String(req.user._id))) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
     const canView = canViewUserContent(req.user, user);
     const posts = canView
       ? await Post.find({
@@ -1268,7 +1319,8 @@ app.get('/api/users/:username/:relationship', authenticate, async (req, res, nex
       return res.status(403).json({ message: 'Follow this private account to view its community.' });
     }
     const ids = req.params.relationship === 'followers' ? user.followers : user.following;
-    const users = await User.find({ _id: { $in: ids } });
+    const hiddenIds = await hiddenUserIds(req.user);
+    const users = await User.find({ _id: { $in: ids, $nin: hiddenIds } });
     return res.json({
       users: users.map(item => ({
         ...cleanUser(item),
@@ -1286,6 +1338,10 @@ app.post('/api/users/:id/follow', authenticate, async (req, res, next) => {
     if (!user) return res.status(404).json({ message: 'User not found.' });
     if (String(user._id) === String(req.user._id)) {
       return res.status(400).json({ message: 'You cannot follow yourself.' });
+    }
+    if (req.user.blocked.some(id => String(id) === String(user._id)) ||
+      user.blocked.some(id => String(id) === String(req.user._id))) {
+      return res.status(404).json({ message: 'User not found.' });
     }
     const alreadyFollowing = req.user.following.some(id => String(id) === String(user._id));
     let requested = false;
@@ -1344,6 +1400,75 @@ app.post('/api/users/:id/follow', authenticate, async (req, res, next) => {
       followersCount: freshTarget.followers.length,
       followingCount: freshUser.following.length
     });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post('/api/users/:id/block', authenticate, async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id) || String(req.params.id) === String(req.user._id)) {
+      return res.status(400).json({ message: 'Choose a valid member to block.' });
+    }
+    const blockedUser = await User.findById(req.params.id).select('_id');
+    if (!blockedUser) return res.status(404).json({ message: 'User not found.' });
+    const pair = [req.user._id, blockedUser._id];
+    const conversations = await Conversation.find({ participants: { $all: pair } }).distinct('_id');
+    await Promise.all([
+      User.updateOne({ _id: req.user._id }, {
+        $addToSet: { blocked: blockedUser._id },
+        $pull: { following: blockedUser._id, followers: blockedUser._id }
+      }),
+      User.updateOne({ _id: blockedUser._id }, {
+        $pull: { following: req.user._id, followers: req.user._id }
+      }),
+      FollowRequest.deleteMany({
+        $or: [
+          { fromUserId: req.user._id, toUserId: blockedUser._id },
+          { fromUserId: blockedUser._id, toUserId: req.user._id }
+        ]
+      }),
+      Notification.deleteMany({
+        $or: [
+          { recipientId: req.user._id, actorId: blockedUser._id },
+          { recipientId: blockedUser._id, actorId: req.user._id }
+        ]
+      }),
+      Conversation.updateMany({ _id: { $in: conversations } }, {
+        $set: { typingUsers: [] }
+      })
+    ]);
+    conversations.forEach(conversationId => pair.forEach(userId => {
+      for (const socketId of activeSockets.get(String(userId)) || []) {
+        io.sockets.sockets.get(socketId)?.leave(conversationRoom(conversationId));
+      }
+    }));
+    pair.forEach(userId => io.to(userRoom(userId)).emit('conversations:deleted', {
+      conversationIds: conversations.map(String)
+    }));
+    return res.json({ blocked: true });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.delete('/api/users/:id/block', authenticate, async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Choose a valid member to unblock.' });
+    }
+    const result = await User.updateOne(
+      { _id: req.user._id },
+      { $pull: { blocked: req.params.id } }
+    );
+    if (!result.matchedCount) return res.status(404).json({ message: 'User not found.' });
+    const conversations = await Conversation.find({
+      participants: { $all: [req.user._id, req.params.id] }
+    }).distinct('_id');
+    [req.user._id, req.params.id].forEach(userId => io.to(userRoom(userId)).emit('conversations:restored', {
+      conversationIds: conversations.map(String)
+    }));
+    return res.json({ blocked: false });
   } catch (error) {
     return next(error);
   }
@@ -1602,7 +1727,10 @@ app.delete('/api/stories/:id', authenticate, async (req, res, next) => {
 
 app.get('/api/conversations', authenticate, async (req, res, next) => {
   try {
-    const conversations = await Conversation.find({ participants: req.user._id })
+    const conversations = await Conversation.find({
+      participants: { $all: [req.user._id], $nin: await hiddenUserIds(req.user) },
+      hiddenFor: { $ne: req.user._id }
+    })
       .sort({ lastMessageAt: -1 })
       .populate('participants', 'name username avatarUrl lastActiveAt')
       .lean();
@@ -1630,7 +1758,10 @@ app.get('/api/conversations', authenticate, async (req, res, next) => {
 
 app.get('/api/conversations/unread-count', authenticate, async (req, res, next) => {
   try {
-    const conversationIds = await Conversation.find({ participants: req.user._id }).distinct('_id');
+    const conversationIds = await Conversation.find({
+      participants: { $all: [req.user._id], $nin: await hiddenUserIds(req.user) },
+      hiddenFor: { $ne: req.user._id }
+    }).distinct('_id');
     const unreadCount = await Message.countDocuments({
       conversationId: { $in: conversationIds },
       senderId: { $ne: req.user._id },
@@ -1663,11 +1794,37 @@ app.post('/api/conversations', authenticate, async (req, res, next) => {
           participants,
           participantKey: participants.join(':'),
           lastMessageAt: new Date()
-        }
+        },
+        $pull: { hiddenFor: req.user._id }
       },
       { new: true, upsert: true, setDefaultsOnInsert: true }
     ).populate('participants', 'name username avatarUrl lastActiveAt');
     return res.status(200).json({ conversation: addConversationPresence(conversation) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.delete('/api/conversations/:id', authenticate, async (req, res, next) => {
+  try {
+    const conversation = await Conversation.findOneAndUpdate({
+      _id: req.params.id,
+      participants: req.user._id
+    }, {
+      $addToSet: { hiddenFor: req.user._id },
+      $pull: { typingUsers: { userId: req.user._id } }
+    }).select('_id');
+    if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
+    await Notification.updateMany({
+      recipientId: req.user._id,
+      type: 'message',
+      entityId: conversation._id,
+      readAt: { $exists: false }
+    }, { $set: { readAt: new Date() } });
+    io.to(userRoom(req.user._id)).emit('conversations:deleted', {
+      conversationIds: [String(conversation._id)]
+    });
+    return res.status(204).end();
   } catch (error) {
     return next(error);
   }
@@ -1691,10 +1848,18 @@ app.get('/api/conversations/:id/messages', authenticate, async (req, res, next) 
     }, { $pull: { typingUsers: { expiresAt: { $lte: new Date() } } } });
     const conversation = await Conversation.findOne({
       _id: req.params.id,
-      participants: req.user._id
+      participants: req.user._id,
+      hiddenFor: { $ne: req.user._id }
     }).populate('participants', 'name username avatarUrl lastActiveAt')
       .populate('typingUsers.userId', 'name username');
     if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
+    const otherId = conversation.participants.find(participant =>
+      String(participant._id) !== String(req.user._id))?._id;
+    const otherUser = otherId ? await User.findById(otherId).select('blocked') : null;
+    if (!otherUser || req.user.blocked.some(id => String(id) === String(otherId)) ||
+      otherUser.blocked.some(id => String(id) === String(req.user._id))) {
+      return res.status(404).json({ message: 'Conversation not found.' });
+    }
     const readResult = await Message.updateMany({
       conversationId: conversation._id,
       senderId: { $ne: req.user._id },
@@ -1756,7 +1921,7 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
     try {
       const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
       if (!text && !req.file) {
-        return res.status(400).json({ message: 'Write a message or attach a photo/video.' });
+        return res.status(400).json({ message: 'Write a message or attach a photo, video or voice message.' });
       }
       if (text.length > 2000) {
         removeUploadedFiles(req.file ? [req.file] : []);
@@ -1768,7 +1933,8 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
       }
       const conversation = await Conversation.findOne({
         _id: req.params.id,
-        participants: req.user._id
+        participants: req.user._id,
+        hiddenFor: { $ne: req.user._id }
       });
       if (!conversation) {
         removeUploadedFiles(req.file ? [req.file] : []);
@@ -1798,7 +1964,9 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
       }
       const mediaUrl = req.file ? await storeUploadedFile(req.file) : '';
       storedMediaUrl = mediaUrl;
-      const mediaType = req.file ? (imageTypes.has(req.file.mimetype) ? 'image' : 'video') : '';
+      const mediaType = req.file
+        ? imageTypes.has(req.file.mimetype) ? 'image' : videoTypes.has(req.file.mimetype) ? 'video' : 'audio'
+        : '';
       const message = await Message.create({
         conversationId: conversation._id,
         senderId: req.user._id,
@@ -1809,7 +1977,8 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
         readBy: [req.user._id]
       });
       messageSaved = true;
-      const lastMessageText = text || (mediaType === 'video' ? 'Video' : 'Photo');
+      const lastMessageText = text || (mediaType === 'video' ? 'Video' :
+        mediaType === 'audio' ? 'Voice message' : 'Photo');
       await Conversation.updateOne(
         { _id: conversation._id, participants: req.user._id },
         {
@@ -1841,6 +2010,121 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
       return next(error);
     }
   });
+});
+
+app.patch('/api/conversations/:id/messages/:messageId', authenticate, async (req, res, next) => {
+  try {
+    const conversation = await Conversation.exists({
+      _id: req.params.id,
+      participants: req.user._id,
+      hiddenFor: { $ne: req.user._id }
+    });
+    if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
+    const message = await Message.findOne({
+      _id: req.params.messageId,
+      conversationId: req.params.id,
+      senderId: req.user._id
+    });
+    if (!message) return res.status(404).json({ message: 'Message not found.' });
+    const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+    if (text.length > 2000) {
+      return res.status(400).json({ message: 'Messages are limited to 2,000 characters.' });
+    }
+    if (!text && !message.mediaUrl) {
+      return res.status(400).json({ message: 'A message needs text or an attachment.' });
+    }
+    message.text = text;
+    message.editedAt = new Date();
+    await message.save();
+    await Conversation.updateOne({
+      _id: req.params.id,
+      lastMessageAt: message.createdAt
+    }, {
+      $set: { lastMessageText: text || (message.mediaType === 'video' ? 'Video' :
+        message.mediaType === 'audio' ? 'Voice message' : 'Photo') }
+    });
+    await message.populate('senderId', 'name username avatarUrl');
+    io.to(conversationRoom(req.params.id)).emit('messages:update', {
+      conversationId: req.params.id,
+      message: message.toObject()
+    });
+    return res.json({ message });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.delete('/api/conversations/:id/messages/:messageId', authenticate, async (req, res, next) => {
+  try {
+    const conversation = await Conversation.findOne({
+      _id: req.params.id,
+      participants: req.user._id,
+      hiddenFor: { $ne: req.user._id }
+    }).select('_id createdAt');
+    if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
+    const message = await Message.findOne({
+      _id: req.params.messageId,
+      conversationId: conversation._id,
+      senderId: req.user._id
+    });
+    if (!message) return res.status(404).json({ message: 'Message not found.' });
+    const mediaUrl = message.mediaUrl;
+    await message.deleteOne();
+    const latestMessage = await Message.findOne({ conversationId: conversation._id })
+      .sort({ createdAt: -1, _id: -1 })
+      .select('text mediaType createdAt');
+    await Conversation.updateOne({ _id: conversation._id }, {
+      $set: {
+        lastMessageText: latestMessage?.text || (latestMessage?.mediaType === 'video' ? 'Video' :
+          latestMessage?.mediaType === 'audio' ? 'Voice message' :
+            latestMessage?.mediaType === 'image' ? 'Photo' : ''),
+        lastMessageAt: latestMessage?.createdAt || conversation.createdAt
+      }
+    });
+    if (mediaUrl) await removeUnusedStoredMedia(mediaUrl);
+    io.to(conversationRoom(conversation._id)).emit('messages:deleted', {
+      conversationId: String(conversation._id),
+      messageId: String(message._id)
+    });
+    return res.status(204).end();
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post('/api/conversations/:id/messages/:messageId/reactions', authenticate, async (req, res, next) => {
+  try {
+    const emoji = req.body.emoji;
+    const allowedReactions = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+    if (!allowedReactions.includes(emoji)) {
+      return res.status(400).json({ message: 'Choose a supported reaction.' });
+    }
+    const conversation = await Conversation.exists({
+      _id: req.params.id,
+      participants: req.user._id,
+      hiddenFor: { $ne: req.user._id }
+    });
+    if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
+    const message = await Message.findOne({
+      _id: req.params.messageId,
+      conversationId: req.params.id
+    });
+    if (!message) return res.status(404).json({ message: 'Message not found.' });
+    const existing = message.reactions.find(reaction =>
+      String(reaction.userId) === String(req.user._id));
+    message.reactions = message.reactions.filter(reaction =>
+      String(reaction.userId) !== String(req.user._id));
+    if (existing?.emoji !== emoji) message.reactions.push({ userId: req.user._id, emoji });
+    await message.save();
+    await message.populate('senderId', 'name username avatarUrl');
+    io.to(conversationRoom(req.params.id)).emit('messages:update', {
+      conversationId: req.params.id,
+      message: message.toObject()
+    });
+    return res.json({ message });
+  } catch (error) {
+    return next(error);
+  }
 });
 
 app.put('/api/conversations/:id/typing', authenticate, async (req, res, next) => {
@@ -1943,7 +2227,9 @@ app.get('/api/communities/:id', authenticate, async (req, res, next) => {
     const community = await Community.findById(req.params.id).lean();
     if (!community) return res.status(404).json({ message: 'Community not found.' });
     const isMember = community.members.some(member => String(member.userId) === String(req.user._id));
+    const hiddenIds = await hiddenUserIds(req.user);
     const visibleAuthors = await User.find({
+      _id: { $nin: hiddenIds },
       $or: [
         { isPrivate: false },
         { _id: req.user._id },

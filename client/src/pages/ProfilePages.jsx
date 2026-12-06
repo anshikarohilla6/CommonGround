@@ -4,7 +4,7 @@ import { Link, useParams } from 'react-router-dom';
 import { request } from '../lib/api.js';
 import { useAuth, useToast } from '../context/AppContext.jsx';
 import { Avatar, ErrorState, FeedSkeleton, IconButton } from '../components/common.jsx';
-import { FollowButton, MessageProfileButton } from '../components/RelationshipButtons.jsx';
+import { BlockButton, FollowButton, MessageProfileButton } from '../components/RelationshipButtons.jsx';
 import { ReportDialog } from '../components/feed/PostInteractions.jsx';
 import { PostGrid } from '../components/feed/PostGrid.jsx';
 
@@ -26,6 +26,26 @@ export function ProfilePage() {
 
   if (error) return <ErrorState message={error} />;
   if (!profile) return <FeedSkeleton />;
+  async function handleBlockChange(result) {
+    if (result.blocked) {
+      setProfile({ _id: profile._id, isBlocked: true, isSelf: false });
+      setPosts([]);
+      return;
+    }
+    try {
+      const restored = await request(`/users/${username}`, {}, token);
+      setProfile(restored.user);
+      setPosts(restored.posts);
+    } catch (loadError) {
+      setError(loadError.message);
+    }
+  }
+
+  if (profile.isBlocked) return <div className="empty-card blocked-profile">
+    <h1>Account unavailable</h1>
+    <p>This account’s profile details are hidden.</p>
+    <BlockButton person={profile} onChange={handleBlockChange} />
+  </div>;
 
   return <div className="profile-page">
     <section className="profile-cover">
@@ -43,6 +63,7 @@ export function ProfilePage() {
                 followersCount: result.followersCount
               }))} /></>}
             {!profile.isSelf && <IconButton label="Report user" onClick={() => setReportOpen(true)}><Flag size={19} /></IconButton>}
+            {!profile.isSelf && <BlockButton person={profile} onChange={handleBlockChange} />}
           </div>
         </div>
         <p className="profile-bio">{profile.bio || 'A new voice on Common Ground.'}</p>
@@ -98,6 +119,14 @@ export function ProfileSettingsPage() {
   const [busy, setBusy] = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [error, setError] = useState('');
+  const [blockedAccounts, setBlockedAccounts] = useState([]);
+  const [blockedError, setBlockedError] = useState('');
+
+  useEffect(() => {
+    request('/users/blocked', {}, token)
+      .then(result => setBlockedAccounts(result.users))
+      .catch(loadError => setBlockedError(loadError.message));
+  }, [token]);
 
   async function save(event) {
     event.preventDefault();
@@ -169,5 +198,16 @@ export function ProfileSettingsPage() {
       {error && <p className="form-error">{error}</p>}
       <div className="settings-footer"><span className="muted">@{user.username}</span><button className="primary-button" disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</button></div>
     </form>
+    <section className="settings-card blocked-accounts-card">
+      <h2>Blocked accounts</h2>
+      <p>Account details are hidden. Unblock an account here if you change your mind.</p>
+      {blockedError && <p className="form-error">{blockedError}</p>}
+      {!blockedAccounts.length && !blockedError && <p className="muted">No blocked accounts.</p>}
+      {blockedAccounts.map(account => <div className="blocked-account-row" key={account._id}>
+        <span>Blocked account</span>
+        <BlockButton person={account} onChange={() =>
+          setBlockedAccounts(current => current.filter(item => item._id !== account._id))} />
+      </div>)}
+    </section>
   </div>;
 }

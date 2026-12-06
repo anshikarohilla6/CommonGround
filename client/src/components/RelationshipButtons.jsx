@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Clock3, LoaderCircle, MessageSquare, UserCheck, UserPlus } from 'lucide-react';
+import { Ban, Clock3, LoaderCircle, MessageSquare, UserCheck, UserPlus } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { request } from '../lib/api.js';
 import { useAuth, useToast } from '../context/AppContext.jsx';
@@ -63,5 +63,36 @@ export function MessageProfileButton({ person }) {
 
   return <button className="secondary-button" onClick={openConversation} disabled={busy}>
     {busy ? <LoaderCircle size={16} className="spin" /> : <MessageSquare size={16} />} Message
+  </button>;
+}
+
+export function BlockButton({ person, onChange }) {
+  const { token } = useAuth();
+  const toast = useToast();
+  const [blocked, setBlocked] = useState(Boolean(person.isBlocked));
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => setBlocked(Boolean(person.isBlocked)), [person._id, person.isBlocked]);
+
+  async function toggleBlock() {
+    setBusy(true);
+    try {
+      const result = await request(`/users/${person._id}/block`, {
+        method: blocked ? 'DELETE' : 'POST'
+      }, token);
+      setBlocked(result.blocked);
+      onChange?.(result);
+      toast(result.blocked ? 'This member has been blocked.' : 'This member has been unblocked.', 'success');
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <button className={`secondary-button ${blocked ? 'danger-button' : ''}`}
+    onClick={toggleBlock} disabled={busy}>
+    {busy ? <LoaderCircle size={16} className="spin" /> : <Ban size={16} />}
+    {blocked ? 'Unblock' : 'Block'}
   </button>;
 }

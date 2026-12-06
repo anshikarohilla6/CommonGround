@@ -72,8 +72,10 @@ React client
 | POST | `/api/auth/register`, `/api/auth/login` | Start a JWT-backed session |
 | POST | `/api/auth/google` | Verify a Google ID token and start a session |
 | POST | `/api/auth/forgot-password`, `/api/auth/reset-password` | Request a reset email and use its expiring token |
-| GET/POST | `/api/conversations` | List or start direct conversations |
-| GET/POST | `/api/conversations/:id/messages` | Read or send direct messages and media |
+| GET/POST/DELETE | `/api/conversations` | List/start conversations or hide one from your inbox |
+| GET/POST | `/api/conversations/:id/messages` | Read or send text, photo, video, and voice messages |
+| PATCH/DELETE | `/api/conversations/:id/messages/:messageId` | Edit or delete your own message |
+| POST | `/api/conversations/:id/messages/:messageId/reactions` | Add or toggle a message reaction |
 | PUT | `/api/conversations/:id/typing` | Publish a short-lived typing indicator |
 | GET/POST | `/api/posts` | Home feed and post creation |
 | PUT | `/api/posts/:id` | Edit a post caption or its selected media |
@@ -83,6 +85,8 @@ React client
 | POST | `/api/uploads` | Upload an image or video |
 | DELETE | `/api/posts/:id` | Author/moderator-only deletion |
 | GET/POST | `/api/users/:username`, `/api/users/:id/follow` | Profile and follow relationship/request |
+| POST/DELETE | `/api/users/:id/block` | Block or unblock a member |
+| GET | `/api/users/blocked` | List blocked account identifiers without profile details |
 | GET | `/api/follow-requests` | List incoming private-account requests |
 | PATCH | `/api/follow-requests/:id` | Approve or decline a follow request |
 | GET/POST | `/api/stories` | Read active status stories or share one that expires after 24 hours |
