@@ -6,11 +6,29 @@ import {
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { CONVERSATION_PROMPTS, mediaUrl, request, timeAgo } from '../lib/api.js';
 import { useAuth } from '../context/AppContext.jsx';
+import { useRealtime } from '../context/RealtimeContext.jsx';
 import { Avatar, IconButton } from '../components/common.jsx';
+
+function mergeMessages(current, incoming) {
+  const merged = new Map(current.map(message => [message._id, message]));
+  incoming.forEach(message => merged.set(message._id, message));
+  return [...merged.values()].sort((first, second) =>
+    new Date(first.createdAt) - new Date(second.createdAt) ||
+    String(first._id).localeCompare(String(second._id)));
+}
+
+function getPresenceLabel(isOnline, lastActiveAt, username) {
+  if (isOnline) return 'Active now';
+  if (!lastActiveAt) return `@${username || 'member'}`;
+  const elapsed = timeAgo(lastActiveAt);
+  if (elapsed === 'just now') return 'Last active just now';
+  return `Last active ${elapsed}${/^\d+[mhd]$/.test(elapsed) ? ' ago' : ''}`;
+}
 
 export function MessagesPage() {
   const { conversationId } = useParams();
   const { token, user } = useAuth();
+  const { socket, presence } = useRealtime();
   const navigate = useNavigate();
   const [conversations, setConversations] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -45,6 +63,36 @@ export function MessagesPage() {
     };
   }, [token]);
 
+  useEffect(() => {
+    if (!socket) return undefined;
+    const handleMessage = payload => {
+      if (!payload?.conversationId || !payload.message) return;
+      const isOwnMessage = String(payload.message.senderId?._id || payload.message.senderId) === user.id;
+      if (!conversations.some(conversation => conversation._id === payload.conversationId)) {
+        request('/conversations', {}, token)
+          .then(result => setConversations(result.conversations))
+          .catch(loadError => setError(loadError.message));
+        return;
+      }
+      setConversations(current => current.map(conversation => {
+        if (conversation._id !== payload.conversationId) return conversation;
+        return {
+          ...conversation,
+          lastMessageText: payload.lastMessageText,
+          lastMessageAt: payload.lastMessageAt,
+          unreadCount: isOwnMessage
+            ? conversation.unreadCount
+            : conversationId === payload.conversationId
+              ? 0
+              : (conversation.unreadCount || 0) + 1
+        };
+      }).sort((first, second) =>
+        new Date(second.lastMessageAt) - new Date(first.lastMessageAt)));
+    };
+    socket.on('messages:new', handleMessage);
+    return () => socket.off('messages:new', handleMessage);
+  }, [socket, conversations, conversationId, token, user.id]);
+
   async function startConversation(person) {
     try {
       const result = await request('/conversations', {
@@ -73,11 +121,13 @@ export function MessagesPage() {
       <div className="conversation-list">
         {conversations.map(conversation => {
           const other = conversation.participants.find(participant => participant._id !== user.id);
+          const currentPresence = other && presence[other._id];
+          const isOnline = currentPresence?.isOnline ?? other?.isOnline;
           return <Link key={conversation._id} to={`/messages/${conversation._id}`}
             className={`conversation-list-item ${conversationId === conversation._id ? 'selected' : ''}`}>
-            <Avatar user={other} />
+            <span className="conversation-avatar"><Avatar user={other} />{isOnline && <i className="presence-dot" aria-label="Active now" />}</span>
             <span className="conversation-summary">
-              <span className="conversation-name-row"><b>{other?.name || 'Common Ground member'}</b><small>{timeAgo(conversation.lastMessageAt)}</small></span>
+              <span className="conversation-name-row"><b>{other?.name || 'Common Ground member'}</b><small>{isOnline ? 'Active now' : timeAgo(conversation.lastMessageAt)}</small></span>
               <span className="conversation-preview">{conversation.lastMessageText || `Message @${other?.username || 'member'}`}</span>
             </span>
             {!!conversation.unreadCount && <span className="unread-dot" aria-label={`${conversation.unreadCount} unread messages`}>{conversation.unreadCount}</span>}
@@ -138,6 +188,7 @@ export function NewConversationPicker({ onSelect, onClose }) {
 
 export function ChatPanel({ conversationId, onBack }) {
   const { token, user } = useAuth();
+  const { socket, connected, connectionError, presence } = useRealtime();
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
@@ -175,18 +226,14 @@ export function ChatPanel({ conversationId, onBack }) {
         if (active) {
           setConversation(result.conversation);
           setMessages(current => {
-            const merged = new Map(current.map(message => [message._id, message]));
-            result.messages.forEach(message => merged.set(message._id, message));
-            if (result.lastOwnMessageId && merged.has(result.lastOwnMessageId)) {
-              const ownMessage = merged.get(result.lastOwnMessageId);
-              merged.set(result.lastOwnMessageId, {
+            const merged = mergeMessages(current, result.messages);
+            if (result.lastOwnMessageId && merged.some(message => message._id === result.lastOwnMessageId)) {
+              return merged.map(ownMessage => ownMessage._id === result.lastOwnMessageId ? {
                 ...ownMessage,
                 readBy: result.lastOwnMessageReadBy
-              });
+              } : ownMessage);
             }
-            return [...merged.values()].sort((first, second) =>
-              new Date(first.createdAt) - new Date(second.createdAt) ||
-              String(first._id).localeCompare(String(second._id)));
+            return merged;
           });
           setError('');
         }
@@ -200,20 +247,72 @@ export function ChatPanel({ conversationId, onBack }) {
     const refreshVisible = () => {
       if (!document.hidden) loadMessages();
     };
-    const timer = window.setInterval(refreshVisible, 5000);
+    const timer = window.setInterval(refreshVisible, connected ? 30000 : 5000);
     document.addEventListener('visibilitychange', refreshVisible);
     return () => {
       active = false;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refreshVisible);
     };
-  }, [conversationId, token]);
+  }, [conversationId, token, connected]);
+
+  useEffect(() => {
+    if (!socket) return undefined;
+    const joinConversation = () => {
+      socket.emit('conversation:join', conversationId, () => {
+        socket.emit('messages:read', conversationId);
+      });
+    };
+    const handleMessage = payload => {
+      if (payload?.conversationId !== conversationId || !payload.message) return;
+      setMessages(current => mergeMessages(current, [payload.message]));
+      const senderId = String(payload.message.senderId?._id || payload.message.senderId);
+      if (senderId !== user.id) socket.emit('messages:read', conversationId);
+    };
+    const handleTyping = update => {
+      if (update?.conversationId !== conversationId || !update.userId) return;
+      setConversation(current => {
+        if (!current) return current;
+        const typingUsers = (current.typingUsers || []).filter(item =>
+          String(item.userId?._id || item.userId) !== update.userId);
+        if (update.typing) typingUsers.push({
+          userId: { _id: update.userId },
+          expiresAt: new Date(Date.now() + 4000)
+        });
+        return { ...current, typingUsers };
+      });
+    };
+    const handleRead = update => {
+      if (update?.conversationId !== conversationId || !update.readerId || update.readerId === user.id) return;
+      setMessages(current => current.map(message => {
+        if (String(message.senderId?._id || message.senderId) !== user.id) return message;
+        const readBy = message.readBy || [];
+        return readBy.some(reader => String(reader?._id || reader) === update.readerId)
+          ? message
+          : { ...message, readBy: [...readBy, update.readerId] };
+      }));
+    };
+
+    socket.on('connect', joinConversation);
+    socket.on('messages:new', handleMessage);
+    socket.on('typing:update', handleTyping);
+    socket.on('messages:read', handleRead);
+    if (socket.connected) joinConversation();
+    return () => {
+      socket.off('connect', joinConversation);
+      socket.off('messages:new', handleMessage);
+      socket.off('typing:update', handleTyping);
+      socket.off('messages:read', handleRead);
+      socket.emit('typing:update', { conversationId, typing: false });
+    };
+  }, [socket, conversationId, user.id]);
 
   useEffect(() => {
     messageEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages[messages.length - 1]?._id]);
 
   function setTypingState(typing) {
+    if (socket?.connected) socket.emit('typing:update', { conversationId, typing });
     request(`/conversations/${conversationId}/typing`, {
       method: 'PUT',
       body: { typing }
@@ -276,7 +375,7 @@ export function ChatPanel({ conversationId, onBack }) {
         method: 'POST',
         body
       }, token);
-      setMessages(current => [...current, result.message]);
+      setMessages(current => mergeMessages(current, [result.message]));
       setText('');
       setFile(null);
       setReplyTo(null);
@@ -288,6 +387,10 @@ export function ChatPanel({ conversationId, onBack }) {
   }
 
   const other = conversation?.participants.find(participant => participant._id !== user.id);
+  const otherPresence = other && presence[other._id];
+  const isOnline = otherPresence?.isOnline ?? other?.isOnline;
+  const lastActiveAt = otherPresence?.lastActiveAt || other?.lastActiveAt;
+  const presenceLabel = getPresenceLabel(isOnline, lastActiveAt, other?.username);
   const otherTyping = conversation?.typingUsers?.some(item =>
     String(item.userId?._id || item.userId) !== user.id &&
     new Date(item.expiresAt).getTime() > Date.now());
@@ -296,11 +399,13 @@ export function ChatPanel({ conversationId, onBack }) {
   return <div className="chat-panel">
     <header className="chat-header">
       <button className="chat-back" onClick={onBack} aria-label="Back to messages"><ArrowLeft size={19} /></button>
-      <Avatar user={other} size="small" />
-      <span><b>{other?.name || 'Conversation'}</b><small>{otherTyping ? <span className="typing-indicator">Typing<span>…</span></span> :
-        other ? `@${other.username}` : 'Private conversation'}</small></span>
+      <span className="chat-avatar"><Avatar user={other} size="small" />{isOnline && <i className="presence-dot" aria-label="Active now" />}</span>
+      <span><b>{other?.name || 'Conversation'}</b><small>{otherTyping
+        ? <span className="typing-indicator">Typing<span>…</span></span>
+        : other ? <span className={isOnline ? 'presence-active' : ''}>{presenceLabel}</span> : 'Private conversation'}</small></span>
       {other && <Link className="chat-profile-link" to={`/u/${other.username}`}>View profile</Link>}
     </header>
+    {connectionError && <p className="chat-live-status" role="status">Live updates are reconnecting. Messages will continue refreshing automatically.</p>}
     <div className="chat-messages" aria-live="polite">
       {loading && !messages.length && <div className="chat-skeleton" aria-label="Loading messages">
         <span /><span /><span /><span />

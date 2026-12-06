@@ -3,6 +3,7 @@ import { Bell, Check } from 'lucide-react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { request } from './lib/api.js';
 import { AuthContext, ToastContext } from './context/AppContext.jsx';
+import { RealtimeProvider } from './context/RealtimeContext.jsx';
 import { NotFoundPage, Protected } from './components/common.jsx';
 import { Shell } from './components/Shell.jsx';
 import { AuthPage, AccountRecoveryPage } from './pages/AuthPages.jsx';
@@ -52,7 +53,7 @@ export default function App() {
     window.setTimeout(() => setToast(null), 3600);
   }
 
-  return <AuthContext.Provider value={authValue}><ToastContext.Provider value={showToast}>
+  return <AuthContext.Provider value={authValue}><ToastContext.Provider value={showToast}><RealtimeProvider token={token}>
     <Routes>
       <Route path="/login" element={user ? <Navigate to="/" replace /> : <AuthPage mode="login" />} />
       <Route path="/register" element={user ? <Navigate to="/" replace /> : <AuthPage mode="register" />} />
@@ -76,5 +77,5 @@ export default function App() {
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
     {toast && <div className={`toast toast-${toast.type}`} role="status">{toast.type === 'success' ? <Check size={17} /> : <Bell size={17} />}{toast.message}</div>}
-  </ToastContext.Provider></AuthContext.Provider>;
+  </RealtimeProvider></ToastContext.Provider></AuthContext.Provider>;
 }

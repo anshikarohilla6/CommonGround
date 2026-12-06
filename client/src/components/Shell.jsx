@@ -122,9 +122,6 @@ export function Shell({ children }) {
         </div>
       </aside>
       <main className="main-content">{children}</main>
-      <aside className="right-rail">
-        <SuggestedPeople />
-      </aside>
     </div>
     <nav className="mobile-nav" aria-label="Mobile navigation">
       {links.filter(link => link.to !== '/saved' && link.to !== '/notifications').map(({ to, label, icon: Icon, count = 0 }) =>
@@ -141,24 +138,39 @@ export function Shell({ children }) {
 export function SuggestedPeople() {
   const { token, user } = useAuth();
   const [people, setPeople] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError('');
     request('/users/search', {}, token)
-      .then(result => setPeople(result.users.filter(person => !person.isFollowing).slice(0, 4)))
-      .catch(() => setError('Suggestions are unavailable right now.'));
+      .then(result => {
+        if (active) setPeople(result.users.filter(person => !person.isFollowing).slice(0, 4));
+      })
+      .catch(() => {
+        if (active) setError('Suggestions are unavailable right now.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
   }, [token, user.followingCount]);
 
-  return <section className="rail-card">
-    <div className="rail-heading"><h3>People to know</h3><Link to="/discover">See all</Link></div>
+  if (!loading && !error && !people.length) return null;
+
+  return <section className="feed-suggestions" aria-label="Suggested people to follow">
+    <div className="suggestion-heading"><div><p className="eyebrow">Grow your circle</p><h2>Suggested for you</h2></div><Link to="/discover">See all</Link></div>
     {error && <p className="muted">{error}</p>}
-    {people.map(person => <div className="suggested-person" key={person._id}>
-      <Link to={`/u/${person.username}`}><Avatar user={person} size="small" /></Link>
-      <Link to={`/u/${person.username}`} className="suggested-name">
-        <b>{person.name}</b><small>@{person.username}</small>
-      </Link>
-      <FollowButton person={person} compact />
-    </div>)}
-    {!people.length && !error && <p className="muted small-copy">Find new voices in Explore.</p>}
+    {loading
+      ? <div className="suggestion-skeletons" aria-label="Loading suggestions"><span /><span /><span /><span /></div>
+      : <div className="suggestion-grid">{people.map(person => <div className="suggestion-card" key={person._id}>
+        <Link to={`/u/${person.username}`}><Avatar user={person} size="small" /></Link>
+        <Link to={`/u/${person.username}`} className="suggested-name">
+          <b>{person.name}</b><small>@{person.username}</small>
+        </Link>
+        <FollowButton person={person} compact />
+      </div>)}</div>}
   </section>;
 }

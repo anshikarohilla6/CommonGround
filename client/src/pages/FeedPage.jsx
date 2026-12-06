@@ -7,6 +7,7 @@ import { FeedSkeleton } from '../components/common.jsx';
 import { PostCard } from '../components/feed/PostCard.jsx';
 import { PostComposer } from '../components/feed/PostComposer.jsx';
 import { StoryTray } from '../components/feed/Stories.jsx';
+import { SuggestedPeople } from '../components/Shell.jsx';
 
 export function FeedPage() {
   const { token } = useAuth();
@@ -61,6 +62,7 @@ export function FeedPage() {
       <button role="tab" aria-selected={feed === 'following'} className={feed === 'following' ? 'selected' : ''}
         onClick={() => setFeed('following')}>Following</button>
     </div>
+    {feed === 'for-you' && <SuggestedPeople />}
     {error && <div className="error-card"><p>{error}</p><button className="secondary-button" onClick={() => loadPosts(0)}>Try again</button></div>}
     {loading && !posts.length && <FeedSkeleton />}
     {!loading && !error && posts.length === 0 && <div className="empty-card">
@@ -70,7 +72,7 @@ export function FeedPage() {
       <Link to="/discover" className="secondary-button"><Compass size={17} /> Find people</Link>
     </div>}
     {posts.map(post => <PostCard key={post._id} post={post} onChanged={updatePost} />)}
-    {loading && posts.length > 0 && <p className="loading-more">Loading more posts…</p>}
+    {loading && posts.length > 0 && <FeedSkeleton />}
     {!loading && hasMore && <button className="load-more" onClick={() => loadPosts(page + 1)}>Show more posts</button>}
     {composerOpen && <PostComposer onClose={() => setComposerOpen(false)} onCreated={post => {
       setPosts(current => [post, ...current]);

@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
@@ -13,14 +14,24 @@ import jsonwebtoken from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import morgan from 'morgan';
 import multer from 'multer';
+import { Server as SocketServer } from 'socket.io';
 import {
   Comment, Community, Conversation, FollowRequest, Message, Notification, Post, Report, Story,
   StoryComment, User
 } from './models.js';
 
 const app = express();
+const httpServer = createServer(app);
 const PORT = process.env.PORT || 5000;
 const secret = process.env.JWT_SECRET || 'development-only-change-me';
+const clientOrigin = process.env.CLIENT_URL || 'http://localhost:5173';
+const io = new SocketServer(httpServer, {
+  cors: { origin: clientOrigin, methods: ['GET', 'POST'] }
+});
+const activeSockets = new Map();
+const disconnectTimers = new Map();
+const userRoom = id => `user:${id}`;
+const conversationRoom = id => `conversation:${id}`;
 const googleClient = process.env.GOOGLE_CLIENT_ID
   ? new OAuth2Client(process.env.GOOGLE_CLIENT_ID)
   : null;
@@ -116,7 +127,7 @@ const uploadStoryMedia = multer({
 }).fields([{ name: 'media', maxCount: 1 }, { name: 'music', maxCount: 1 }]);
 const uploadMessageMedia = createUpload(mediaTypes, 50 * 1024 * 1024, 'Choose a supported image or video file.').single('media');
 
-app.use(cors({ origin: process.env.CLIENT_URL || 'http://localhost:5173' }));
+app.use(cors({ origin: clientOrigin }));
 app.use(express.json({ limit: '1mb' }));
 app.use(morgan('dev'));
 app.use('/uploads', express.static(uploadsDir, { index: false, maxAge: '1d' }));
@@ -171,6 +182,24 @@ const createToken = user => jsonwebtoken.sign(
   { expiresIn: '7d' }
 );
 
+function addUserPresence(user) {
+  if (!user) return null;
+  const value = typeof user.toObject === 'function' ? user.toObject() : user;
+  return {
+    ...value,
+    isOnline: activeSockets.has(String(value._id)),
+    lastActiveAt: value.lastActiveAt || null
+  };
+}
+
+function addConversationPresence(conversation) {
+  const value = typeof conversation.toObject === 'function' ? conversation.toObject() : conversation;
+  return {
+    ...value,
+    participants: value.participants.map(addUserPresence)
+  };
+}
+
 const cleanUser = user => ({
   _id: user._id,
   id: String(user._id),
@@ -180,6 +209,8 @@ const cleanUser = user => ({
   bio: user.bio,
   interests: user.interests || [],
   avatarUrl: user.avatarUrl || '',
+  lastActiveAt: user.lastActiveAt || null,
+  isOnline: activeSockets.has(String(user._id)),
   isPrivate: Boolean(user.isPrivate),
   followersCount: user.followers?.length || 0,
   followingCount: user.following?.length || 0
@@ -212,6 +243,144 @@ async function authenticate(req, res, next) {
     return res.status(401).json({ message: 'Invalid or expired session' });
   }
 }
+
+async function conversationPeers(userId) {
+  const participantIds = await Conversation.distinct('participants', { participants: userId });
+  return participantIds.map(String).filter(participantId => participantId !== userId);
+}
+
+async function publishPresence(userId, isOnline, lastActiveAt = null) {
+  const presence = { userId, isOnline, lastActiveAt };
+  const peers = await conversationPeers(userId);
+  peers.forEach(peerId => io.to(userRoom(peerId)).emit('presence:update', presence));
+}
+
+io.use(async (socket, next) => {
+  try {
+    const rawToken = socket.handshake.auth?.token;
+    if (!rawToken) return next(new Error('Authentication required.'));
+    const payload = jsonwebtoken.verify(rawToken, secret);
+    const user = await User.findById(payload.id).select('passwordChangedAt');
+    if (!user || (user.passwordChangedAt &&
+      payload.iat < Math.ceil(user.passwordChangedAt.getTime() / 1000))) {
+      return next(new Error('Invalid or expired session.'));
+    }
+    socket.data.userId = String(user._id);
+    return next();
+  } catch {
+    return next(new Error('Invalid or expired session.'));
+  }
+});
+
+io.on('connection', socket => {
+  const userId = socket.data.userId;
+  const pendingDisconnect = disconnectTimers.get(userId);
+  if (pendingDisconnect) {
+    clearTimeout(pendingDisconnect);
+    disconnectTimers.delete(userId);
+  }
+  const sockets = activeSockets.get(userId) || new Set();
+  const wasOnline = sockets.size > 0;
+  sockets.add(socket.id);
+  activeSockets.set(userId, sockets);
+  socket.join(userRoom(userId));
+
+  async function loadPresence() {
+    const conversationIds = await Conversation.find({ participants: userId }).distinct('_id');
+    await Promise.all(conversationIds.map(id => socket.join(conversationRoom(id))));
+    const peers = await conversationPeers(userId);
+    const users = await User.find({ _id: { $in: peers } }).select('lastActiveAt').lean();
+    users.forEach(person => socket.emit('presence:update', {
+      userId: String(person._id),
+      isOnline: activeSockets.has(String(person._id)),
+      lastActiveAt: person.lastActiveAt || null
+    }));
+    if (!wasOnline) await publishPresence(userId, true);
+  }
+  loadPresence().catch(error => console.error('Realtime presence setup failed:', error));
+
+  socket.on('conversation:join', async (conversationId, acknowledge) => {
+    if (!mongoose.isValidObjectId(conversationId)) return;
+    try {
+      const isParticipant = await Conversation.exists({
+        _id: conversationId,
+        participants: userId
+      });
+      if (isParticipant) {
+        await socket.join(conversationRoom(conversationId));
+        if (typeof acknowledge === 'function') acknowledge();
+      }
+    } catch (error) {
+      console.error('Realtime conversation join failed:', error);
+    }
+  });
+
+  socket.on('typing:update', payload => {
+    const conversationId = String(payload?.conversationId || '');
+    const room = conversationRoom(conversationId);
+    if (!mongoose.isValidObjectId(conversationId) || typeof payload?.typing !== 'boolean' ||
+      !socket.rooms.has(room)) return;
+    socket.to(room).emit('typing:update', { conversationId, userId, typing: payload.typing });
+  });
+
+  socket.on('messages:read', async conversationId => {
+    const id = String(conversationId || '');
+    const room = conversationRoom(id);
+    if (!mongoose.isValidObjectId(id) || !socket.rooms.has(room)) return;
+    try {
+      const result = await Message.updateMany({
+        conversationId: id,
+        senderId: { $ne: userId },
+        readBy: { $ne: userId }
+      }, { $addToSet: { readBy: userId } });
+      await Notification.updateMany({
+        recipientId: userId,
+        type: 'message',
+        entityId: id,
+        readAt: { $exists: false }
+      }, { $set: { readAt: new Date() } });
+      if (result.modifiedCount) {
+        io.to(room).emit('messages:read', { conversationId: id, readerId: userId });
+      }
+    } catch (error) {
+      console.error('Realtime read receipt failed:', error);
+    }
+  });
+
+  socket.on('disconnect', () => {
+    const connectedSockets = activeSockets.get(userId);
+    connectedSockets?.delete(socket.id);
+    if (connectedSockets?.size) return;
+
+    const timer = setTimeout(async () => {
+      if (activeSockets.get(userId)?.size) return;
+      activeSockets.delete(userId);
+      disconnectTimers.delete(userId);
+      const lastActiveAt = new Date();
+      try {
+        const conversationIds = await Conversation.find({ participants: userId }).distinct('_id');
+        await Promise.all([
+          User.updateOne({ _id: userId }, { $set: { lastActiveAt } }),
+          Conversation.updateMany(
+            { participants: userId },
+            { $pull: { typingUsers: { userId } } }
+          )
+        ]);
+        conversationIds.forEach(conversationId => {
+          io.to(conversationRoom(conversationId)).emit('typing:update', {
+            conversationId: String(conversationId),
+            userId,
+            typing: false
+          });
+        });
+        await publishPresence(userId, false, lastActiveAt);
+      } catch (error) {
+        console.error('Realtime disconnect update failed:', error);
+      }
+    }, 10000);
+    disconnectTimers.set(userId, timer);
+  });
+});
 
 function requireModerator(req, res, next) {
   if (req.user.role !== 'moderator') {
@@ -1435,7 +1604,7 @@ app.get('/api/conversations', authenticate, async (req, res, next) => {
   try {
     const conversations = await Conversation.find({ participants: req.user._id })
       .sort({ lastMessageAt: -1 })
-      .populate('participants', 'name username avatarUrl')
+      .populate('participants', 'name username avatarUrl lastActiveAt')
       .lean();
     const unreadGroups = await Message.aggregate([
       {
@@ -1450,6 +1619,7 @@ app.get('/api/conversations', authenticate, async (req, res, next) => {
     const unreadCounts = new Map(unreadGroups.map(item => [String(item._id), item.unreadCount]));
     const results = conversations.map(conversation => ({
       ...conversation,
+      participants: conversation.participants.map(addUserPresence),
       unreadCount: unreadCounts.get(String(conversation._id)) || 0
     }));
     return res.json({ conversations: results });
@@ -1496,8 +1666,8 @@ app.post('/api/conversations', authenticate, async (req, res, next) => {
         }
       },
       { new: true, upsert: true, setDefaultsOnInsert: true }
-    ).populate('participants', 'name username avatarUrl');
-    return res.status(200).json({ conversation });
+    ).populate('participants', 'name username avatarUrl lastActiveAt');
+    return res.status(200).json({ conversation: addConversationPresence(conversation) });
   } catch (error) {
     return next(error);
   }
@@ -1522,14 +1692,20 @@ app.get('/api/conversations/:id/messages', authenticate, async (req, res, next) 
     const conversation = await Conversation.findOne({
       _id: req.params.id,
       participants: req.user._id
-    }).populate('participants', 'name username avatarUrl')
+    }).populate('participants', 'name username avatarUrl lastActiveAt')
       .populate('typingUsers.userId', 'name username');
     if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
-    await Message.updateMany({
+    const readResult = await Message.updateMany({
       conversationId: conversation._id,
       senderId: { $ne: req.user._id },
       readBy: { $ne: req.user._id }
     }, { $addToSet: { readBy: req.user._id } });
+    if (readResult.modifiedCount) {
+      io.to(conversationRoom(conversation._id)).emit('messages:read', {
+        conversationId: String(conversation._id),
+        readerId: String(req.user._id)
+      });
+    }
     await Notification.updateMany({
       recipientId: req.user._id,
       type: 'message',
@@ -1562,7 +1738,7 @@ app.get('/api/conversations/:id/messages', authenticate, async (req, res, next) 
     ]);
     if (!cursor) messages.reverse();
     return res.json({
-      conversation,
+      conversation: addConversationPresence(conversation),
       messages,
       lastOwnMessageId: lastOwnMessage?._id || null,
       lastOwnMessageReadBy: lastOwnMessage?.readBy || []
@@ -1646,6 +1822,12 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
           populate: { path: 'senderId', select: 'name username avatarUrl' }
         }
       ]);
+      io.to(userRoom(req.user._id)).to(userRoom(otherId)).emit('messages:new', {
+        conversationId: String(conversation._id),
+        message: message.toObject(),
+        lastMessageText: conversation.lastMessageText,
+        lastMessageAt: conversation.lastMessageAt
+      });
       return res.status(201).json({ message });
     } catch (error) {
       if (!messageSaved) {
@@ -1934,7 +2116,7 @@ async function connectToDatabase() {
 }
 
 connectToDatabase()
-  .then(() => app.listen(PORT, () => console.log(`API listening on :${PORT}`)))
+  .then(() => httpServer.listen(PORT, () => console.log(`API listening on :${PORT}`)))
   .catch(error => {
     console.error('MongoDB connection failed:', error.message);
     process.exit(1);

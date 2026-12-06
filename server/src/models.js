@@ -22,6 +22,7 @@ const userSchema = new Schema({
   bio: { type: String, maxlength: 300, default: '' },
   interests: { type: [String], default: [] },
   avatarUrl: { type: String, default: '' },
+  lastActiveAt: { type: Date, default: null },
   isPrivate: { type: Boolean, default: false },
   followers: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   following: [{ type: Schema.Types.ObjectId, ref: 'User' }],
