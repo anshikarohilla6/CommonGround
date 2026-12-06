@@ -1809,10 +1809,14 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
         readBy: [req.user._id]
       });
       messageSaved = true;
-      conversation.lastMessageText = text || (mediaType === 'video' ? 'Video' : 'Photo');
-      conversation.lastMessageAt = message.createdAt;
-      conversation.typingUsers = conversation.typingUsers.filter(item => String(item.userId) !== String(req.user._id));
-      await conversation.save();
+      const lastMessageText = text || (mediaType === 'video' ? 'Video' : 'Photo');
+      await Conversation.updateOne(
+        { _id: conversation._id, participants: req.user._id },
+        {
+          $set: { lastMessageText, lastMessageAt: message.createdAt },
+          $pull: { typingUsers: { userId: req.user._id } }
+        }
+      );
       await notify(otherId, req.user._id, 'message', conversation._id);
       await message.populate([
         { path: 'senderId', select: 'name username avatarUrl' },
@@ -1825,8 +1829,8 @@ app.post('/api/conversations/:id/messages', authenticate, (req, res, next) => {
       io.to(userRoom(req.user._id)).to(userRoom(otherId)).emit('messages:new', {
         conversationId: String(conversation._id),
         message: message.toObject(),
-        lastMessageText: conversation.lastMessageText,
-        lastMessageAt: conversation.lastMessageAt
+        lastMessageText,
+        lastMessageAt: message.createdAt
       });
       return res.status(201).json({ message });
     } catch (error) {
@@ -1847,17 +1851,34 @@ app.put('/api/conversations/:id/typing', authenticate, async (req, res, next) =>
     const conversation = await Conversation.findOne({
       _id: req.params.id,
       participants: req.user._id
-    });
+    }).select('_id participants').lean();
     if (!conversation) return res.status(404).json({ message: 'Conversation not found.' });
-    conversation.typingUsers = conversation.typingUsers.filter(item =>
-      String(item.userId) !== String(req.user._id) && item.expiresAt > new Date());
-    if (req.body.typing) {
-      conversation.typingUsers.push({
-        userId: req.user._id,
-        expiresAt: new Date(Date.now() + 5000)
-      });
-    }
-    await conversation.save();
+    const now = new Date();
+    const retainedTypingUsers = {
+      $filter: {
+        input: { $ifNull: ['$typingUsers', []] },
+        as: 'typingUser',
+        cond: {
+          $and: [
+            { $ne: ['$$typingUser.userId', req.user._id] },
+            { $gt: ['$$typingUser.expiresAt', now] }
+          ]
+        }
+      }
+    };
+    const typingUsers = req.body.typing
+      ? {
+        $concatArrays: [
+          retainedTypingUsers,
+          [{ userId: req.user._id, expiresAt: new Date(now.getTime() + 5000) }]
+        ]
+      }
+      : retainedTypingUsers;
+    const updateResult = await Conversation.updateOne(
+      { _id: conversation._id, participants: req.user._id },
+      [{ $set: { typingUsers } }]
+    );
+    if (!updateResult.matchedCount) return res.status(404).json({ message: 'Conversation not found.' });
     const typingUpdate = {
       conversationId: String(conversation._id),
       userId: String(req.user._id),
