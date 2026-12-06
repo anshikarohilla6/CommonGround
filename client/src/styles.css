@@ -185,6 +185,14 @@ h1, h2, h3 { font-family: Manrope, 'DM Sans', sans-serif; letter-spacing: -.035e
 .chat-attach-button input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
 .chat-record-button { display: grid; flex: 0 0 auto; place-items: center; width: 38px; height: 38px; color: var(--accent-dark); background: var(--accent-soft); border: 0; border-radius: 11px; }
 .chat-record-button.recording { color: white; background: var(--danger); animation: pulse 1s infinite; }
+.chat-recording-status { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; padding: 8px 12px; color: #85404b; background: #fff1f3; border-top: 1px solid #f5dce1; font-size: 11px; }
+.chat-recording-dot { width: 9px; height: 9px; background: var(--danger); border-radius: 50%; animation: pulse 1s infinite; }
+.chat-recording-status time { font-variant-numeric: tabular-nums; font-weight: 700; }
+.chat-recording-status > span:last-child { color: var(--muted); }
+.chat-render-error { display: grid; align-content: center; justify-items: center; gap: 10px; width: 100%; padding: 24px; text-align: center; }
+.chat-render-error h2, .chat-render-error p { margin: 0; }
+.chat-render-error h2 { font-size: 15px; }
+.chat-render-error p { max-width: 320px; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .chat-replying-to { display: flex; align-items: center; justify-content: space-between; gap: 9px; padding: 8px 12px; color: #53665e; background: #f2f7f4; border-top: 1px solid var(--line); }
 .chat-replying-to > span { display: grid; min-width: 0; gap: 2px; }
 .chat-replying-to b, .chat-replying-to small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

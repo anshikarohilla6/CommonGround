@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft, Check, CheckCheck, Image as ImageIcon, LoaderCircle, Mic,
-  MessageCircle, MessageSquare, Pencil, Plus, Reply, Search, Send, SmilePlus, Trash2, X
+  MessageCircle, MessageSquare, Pencil, Plus, Reply, Search, Send, SmilePlus, Square, Trash2, X
 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { CONVERSATION_PROMPTS, mediaUrl, request, timeAgo } from '../lib/api.js';
@@ -23,6 +23,29 @@ function getPresenceLabel(isOnline, lastActiveAt, username) {
   const elapsed = timeAgo(lastActiveAt);
   if (elapsed === 'just now') return 'Last active just now';
   return `Last active ${elapsed}${/^\d+[mhd]$/.test(elapsed) ? ' ago' : ''}`;
+}
+
+class ChatPanelBoundary extends React.Component {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error) {
+    console.error('Chat panel rendering failed:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return <div className="chat-render-error" role="alert">
+        <h2>This conversation could not be displayed.</h2>
+        <p>Your messages are still saved. Return to your inbox and reopen the conversation.</p>
+        <button className="secondary-button" onClick={this.props.onBack}>Back to messages</button>
+      </div>;
+    }
+    return this.props.children;
+  }
 }
 
 export function MessagesPage() {
@@ -173,8 +196,10 @@ export function MessagesPage() {
     </aside>
     <section className="conversation-stage">
       {conversationId
-        ? <ChatPanel key={conversationId} conversationId={conversationId} onBack={() => navigate('/messages')}
-          onDelete={() => deleteConversation(conversationId)} />
+        ? <ChatPanelBoundary key={conversationId} onBack={() => navigate('/messages')}>
+          <ChatPanel conversationId={conversationId} onBack={() => navigate('/messages')}
+            onDelete={() => deleteConversation(conversationId)} />
+        </ChatPanelBoundary>
         : <div className="messages-welcome"><span><MessageSquare size={27} /></span><h2>Select a conversation</h2><p>Choose a conversation or start a new message.</p><button className="primary-button" onClick={() => setNewMessageOpen(true)}><Plus size={17} /> New message</button></div>}
     </section>
   </div>;
@@ -232,6 +257,7 @@ export function ChatPanel({ conversationId, onBack, onDelete }) {
   const [text, setText] = useState('');
   const [file, setFile] = useState(null);
   const [recording, setRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [previewUrl, setPreviewUrl] = useState('');
   const [replyTo, setReplyTo] = useState(null);
   const [editingId, setEditingId] = useState('');
@@ -272,6 +298,15 @@ export function ChatPanel({ conversationId, onBack, onDelete }) {
     }
     voiceStream.current?.getTracks().forEach(track => track.stop());
   }, []);
+
+  useEffect(() => {
+    if (!recording) {
+      setRecordingSeconds(0);
+      return undefined;
+    }
+    const timer = window.setInterval(() => setRecordingSeconds(seconds => seconds + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [recording]);
 
   useEffect(() => {
     let active = true;
@@ -468,7 +503,7 @@ export function ChatPanel({ conversationId, onBack, onDelete }) {
       recorder.onstop = () => {
         stream.getTracks().forEach(track => track.stop());
         voiceStream.current = null;
-        const type = recorder.mimeType || 'audio/webm';
+        const type = (recorder.mimeType || 'audio/webm').split(';')[0].toLowerCase();
         const extension = type.includes('ogg') ? 'ogg' : type.includes('mp4') ? 'm4a' : 'webm';
         const voiceMessage = new File([new Blob(chunks, { type })], `voice-message.${extension}`, { type });
         if (voiceMessage.size > 50 * 1024 * 1024) {
@@ -483,6 +518,7 @@ export function ChatPanel({ conversationId, onBack, onDelete }) {
       voiceRecorder.current = recorder;
       recorder.start();
       setError('');
+      setRecordingSeconds(0);
       setRecording(true);
     } catch (recordError) {
       stream?.getTracks().forEach(track => track.stop());
@@ -679,14 +715,21 @@ export function ChatPanel({ conversationId, onBack, onDelete }) {
         <img src={previewUrl} alt="Message attachment preview" />}
       <IconButton label="Remove attachment" onClick={() => setFile(null)}><X size={16} /></IconButton>
     </div>}
+    {recording && <div className="chat-recording-status" role="status">
+      <span className="chat-recording-dot" />
+      <b>Recording voice message</b>
+      <time>{`${String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:${String(recordingSeconds % 60).padStart(2, '0')}`}</time>
+      <span>Tap stop to finish.</span>
+    </div>}
     <form className="chat-compose" onSubmit={send}>
     <label className="chat-attach-button" aria-label="Attach a photo, video or audio" title="Attach a photo, video or audio">
       <ImageIcon size={19} /><input type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,audio/*" onChange={chooseFile} />
       </label>
     <button className={`chat-record-button ${recording ? 'recording' : ''}`} type="button"
-      onClick={toggleVoiceRecording} aria-label={recording ? 'Stop voice recording' : 'Record voice message'}
+      onClick={toggleVoiceRecording} disabled={busy}
+      aria-label={recording ? 'Stop voice recording' : 'Record voice message'}
       title={recording ? 'Stop recording' : 'Record a voice message'}>
-      {recording ? <X size={18} /> : <Mic size={18} />}
+      {recording ? <Square size={16} fill="currentColor" /> : <Mic size={18} />}
     </button>
       <textarea ref={composerRef} value={text} onChange={event => updateText(event.target.value)}
         onKeyDown={event => {
@@ -696,7 +739,7 @@ export function ChatPanel({ conversationId, onBack, onDelete }) {
           }
         }}
         placeholder="Write a message…" aria-label="Write a message" rows={1} maxLength={2000} />
-      <button className="primary-button" type="submit" disabled={busy || (!text.trim() && !file)} aria-label="Send message">
+      <button className="primary-button" type="submit" disabled={busy || recording || (!text.trim() && !file)} aria-label="Send message">
         {busy ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}
       </button>
     </form>
